@@ -78,6 +78,8 @@ pub use schema::ApSchema;
 pub use style::Rgba;
 
 #[cfg(feature = "registry")]
-pub use decoder::{StepDecoder, make_decoder, register_mesh3d, scene_from_model};
+pub use decoder::{
+    StepDecoder, make_decoder, register_mesh3d, scene_from_model, scene_from_model_with,
+};
 #[cfg(feature = "registry")]
 pub use encoder::{StepEncoder, encode_scene};

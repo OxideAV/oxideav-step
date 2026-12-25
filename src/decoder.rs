@@ -16,7 +16,7 @@
 //!   metres; STEP models are Z-up (`up_axis = PosZ`, `front_axis =
 //!   NegY` — the front view looks along +Y).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use oxideav_core::Error as CoreError;
 use oxideav_mesh3d::{
@@ -26,12 +26,21 @@ use oxideav_mesh3d::{
 use serde_json::Value as Json;
 
 use crate::error::Error;
+use crate::geom::GeometryLimits;
 use crate::model::{ReadOptions, StepModel, read_step_with};
 use crate::style::Rgba;
 
-/// Largest number of scene nodes an assembly may expand into (shared
-/// sub-assemblies multiply).
-const MAX_NODES: usize = 2_000_000;
+/// Triangles the per-occurrence colour variants of the part meshes may
+/// add to a scene (each variant is a recoloured copy of a part mesh).
+const MAX_VARIANT_TRIANGLES: usize = 20_000_000;
+
+/// Comparisons spent matching context-dependent colours against
+/// occurrence paths before the remaining overrides are dropped.
+const MAX_OVERRIDE_WORK: u64 = 50_000_000;
+
+/// Bytes of names / ids / layer labels copied into nodes and primitives
+/// (a shared sub-assembly expands into one node per use).
+const MAX_TEXT_BYTES: usize = 256 << 20;
 
 /// STEP decoder front-end for the OxideAV 3D-format registry.
 #[derive(Debug, Clone, Default)]
@@ -64,7 +73,7 @@ impl Mesh3DDecoder for StepDecoder {
             Error::NoGeometry(m) => CoreError::Unsupported(m),
             Error::Parse(p) => CoreError::InvalidData(p.to_string()),
         })?;
-        Ok(scene_from_model(&model))
+        Ok(scene_from_model_with(&model, &self.options.geometry_limits))
     }
 }
 
@@ -84,8 +93,17 @@ fn unit_of(metres: f64) -> Option<Unit> {
         .map(|&(_, u)| u)
 }
 
-/// Map a [`StepModel`] onto a [`Scene3D`].
+/// Map a [`StepModel`] onto a [`Scene3D`] with the default
+/// [`GeometryLimits`].
 pub fn scene_from_model(model: &StepModel) -> Scene3D {
+    scene_from_model_with(model, &GeometryLimits::default())
+}
+
+/// Map a [`StepModel`] onto a [`Scene3D`]; the assembly structure
+/// expands into at most [`GeometryLimits::max_nodes`] nodes (occurrences
+/// past the cap are left out and `step:nodes_truncated` is set in the
+/// scene extras).
+pub fn scene_from_model_with(model: &StepModel, limits: &GeometryLimits) -> Scene3D {
     let mut scene = Scene3D::new();
     scene.up_axis = Axis::PosZ;
     scene.front_axis = Axis::NegY;
@@ -117,7 +135,23 @@ pub fn scene_from_model(model: &StepModel) -> Scene3D {
         base: Vec::with_capacity(model.parts.len()),
         variants: HashMap::new(),
         count: 0,
+        max_nodes: limits.max_nodes,
+        nodes_truncated: false,
+        by_path_id: HashMap::new(),
+        part_items: HashMap::new(),
+        variant_triangles: 0,
+        override_work: 0,
+        text_left: MAX_TEXT_BYTES,
+        overrides_dropped: false,
     };
+    for (i, oc) in model.occurrence_colours.iter().enumerate() {
+        for &p in &oc.path {
+            let list = b.by_path_id.entry((oc.path.len(), p)).or_default();
+            if list.last() != Some(&i) {
+                list.push(i);
+            }
+        }
+    }
     for i in 0..model.parts.len() {
         let id = b.build_mesh(i, &[]);
         b.base.push(id);
@@ -131,7 +165,19 @@ pub fn scene_from_model(model: &StepModel) -> Scene3D {
             roots.push(id);
         }
     }
+    let dropped = b.overrides_dropped;
+    let truncated = b.nodes_truncated;
     let mut scene = b.scene;
+    if truncated {
+        scene
+            .extras
+            .insert("step:nodes_truncated".into(), Json::Bool(true));
+    }
+    if dropped {
+        scene
+            .extras
+            .insert("step:colour_overrides_dropped".into(), Json::Bool(true));
+    }
     for r in roots {
         scene.add_root(r);
     }
@@ -180,6 +226,19 @@ struct SceneBuilder<'m> {
     /// Per-occurrence colour variants: (part, overrides) → mesh.
     variants: HashMap<VariantKey, Option<MeshId>>,
     count: usize,
+    max_nodes: usize,
+    nodes_truncated: bool,
+    /// (context length, context element) → the occurrence colours whose
+    /// context has that length and names that element.
+    by_path_id: HashMap<(usize, u64), Vec<usize>>,
+    /// Per part: the shape items and faces it holds (built on demand).
+    part_items: HashMap<usize, HashSet<u64>>,
+    variant_triangles: usize,
+    override_work: u64,
+    text_left: usize,
+    /// Set when a cap made some per-occurrence colours fall back to the
+    /// part's own colours.
+    overrides_dropped: bool,
 }
 
 fn colour_key(c: Rgba) -> [u32; 4] {
@@ -205,30 +264,43 @@ impl SceneBuilder<'_> {
         })
     }
 
+    /// An owned copy of a model string while the scene's text allowance
+    /// lasts.
+    fn text(&mut self, s: &str) -> Option<String> {
+        self.text_left = self.text_left.checked_sub(s.len())?;
+        Some(s.to_string())
+    }
+
     /// The mesh of part `i` with `overrides` applied (an override on a
     /// shape item recolours the whole item, one on a face that face).
     fn build_mesh(&mut self, i: usize, overrides: &[Override]) -> Option<MeshId> {
-        let part = self.model.parts.get(i)?;
+        let model = self.model;
+        let part = model.parts.get(i)?;
         if part.shapes.is_empty() {
             return None;
         }
-        let mut mesh = Mesh::new(part.name.clone());
+        let name = part.name.as_deref().and_then(|n| self.text(n));
+        let mut mesh = Mesh::new(name);
+        let overrides: HashMap<u64, Rgba> = overrides.iter().rev().copied().collect();
         for shape in &part.shapes {
-            for (colour, mut prim) in split_by_colour(shape, self.factor, overrides) {
+            for (colour, mut prim) in split_by_colour(shape, self.factor, &overrides) {
                 if let Some(c) = colour {
                     prim.material = Some(self.material(c));
                 }
-                if let Some(n) = &shape.name {
-                    prim.extras
-                        .insert("step:name".into(), Json::String(n.clone()));
+                if let Some(n) = shape.name.as_deref().and_then(|n| self.text(n)) {
+                    prim.extras.insert("step:name".into(), Json::String(n));
                 }
                 prim.extras
                     .insert("step:item".into(), Json::Number(shape.item.into()));
-                if !shape.layers.is_empty() {
-                    prim.extras.insert(
-                        "step:layers".into(),
-                        Json::Array(shape.layers.iter().cloned().map(Json::String).collect()),
-                    );
+                let layers: Vec<Json> = shape
+                    .layers
+                    .iter()
+                    .filter_map(|l| self.text(l))
+                    .map(Json::String)
+                    .collect();
+                if !layers.is_empty() {
+                    prim.extras
+                        .insert("step:layers".into(), Json::Array(layers));
                 }
                 mesh.primitives.push(prim);
             }
@@ -236,27 +308,65 @@ impl SceneBuilder<'_> {
         Some(self.scene.add_mesh(mesh))
     }
 
+    /// True when part `i` holds shape item / face `item`.
+    fn part_has_item(&mut self, i: usize, item: u64) -> bool {
+        let model = self.model;
+        self.part_items
+            .entry(i)
+            .or_insert_with(|| {
+                let mut set = HashSet::new();
+                if let Some(part) = model.parts.get(i) {
+                    for s in &part.shapes {
+                        set.insert(s.item);
+                        set.extend(s.triangle_faces.iter().copied());
+                    }
+                }
+                set
+            })
+            .contains(&item)
+    }
+
     /// The overrides that apply to part `i` at occurrence path `path`
     /// (per level: the placing relationship / mapped item and the usage
     /// id; a style context may name either).
-    fn overrides_for(&self, i: usize, path: &[[u64; 2]]) -> Vec<Override> {
-        let Some(part) = self.model.parts.get(i) else {
+    fn overrides_for(&mut self, i: usize, path: &[[u64; 2]]) -> Vec<Override> {
+        let model = self.model;
+        let Some(last) = path.last() else {
             return Vec::new();
         };
-        let mut out: Vec<Override> = Vec::new();
-        for oc in &self.model.occurrence_colours {
-            let same_path = oc.path.len() == path.len()
-                && path
-                    .iter()
-                    .all(|level| oc.path.iter().any(|p| level.contains(p)));
-            if !same_path {
-                continue;
+        if self.overrides_dropped || model.occurrence_colours.is_empty() || i >= model.parts.len() {
+            return Vec::new();
+        }
+        // Only a colour whose context names the innermost level can
+        // match; candidates come out in file order.
+        let mut candidates: Vec<usize> = Vec::new();
+        for id in [last[0], last[1]] {
+            if let Some(list) = self.by_path_id.get(&(path.len(), id)) {
+                self.override_work += list.len() as u64;
+                if self.override_work > MAX_OVERRIDE_WORK {
+                    self.overrides_dropped = true;
+                    return Vec::new();
+                }
+                candidates.extend_from_slice(list);
             }
-            let applies = part
-                .shapes
+            if last[1] == last[0] {
+                break;
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut out: Vec<Override> = Vec::new();
+        for c in candidates {
+            let oc = &model.occurrence_colours[c];
+            self.override_work += 1 + (path.len() * oc.path.len()) as u64;
+            if self.override_work > MAX_OVERRIDE_WORK {
+                self.overrides_dropped = true;
+                return Vec::new();
+            }
+            let same_path = path
                 .iter()
-                .any(|s| s.item == oc.item || s.triangle_faces.contains(&oc.item));
-            if applies {
+                .all(|level| oc.path.iter().any(|p| level.contains(p)));
+            if same_path && self.part_has_item(i, oc.item) {
                 out.push((oc.item, oc.colour));
             }
         }
@@ -278,6 +388,16 @@ impl SceneBuilder<'_> {
         if let Some(m) = self.variants.get(&key) {
             return *m;
         }
+        let triangles: usize = self
+            .model
+            .parts
+            .get(i)
+            .map_or(0, |p| p.shapes.iter().map(|s| s.mesh.triangles.len()).sum());
+        if self.variant_triangles.saturating_add(triangles) > MAX_VARIANT_TRIANGLES {
+            self.overrides_dropped = true;
+            return self.base.get(i).copied().flatten();
+        }
+        self.variant_triangles += triangles;
         let m = self.build_mesh(i, &overrides);
         self.variants.insert(key, m);
         m
@@ -289,14 +409,22 @@ impl SceneBuilder<'_> {
         parts_path: &mut Vec<usize>,
         occ_path: &mut Vec<[u64; 2]>,
     ) -> Option<NodeId> {
-        if parts_path.contains(&occ.part) || self.count >= MAX_NODES || parts_path.len() > 256 {
+        if self.count >= self.max_nodes {
+            self.nodes_truncated = true;
+            return None;
+        }
+        if parts_path.contains(&occ.part) || parts_path.len() > 256 {
             return None;
         }
         let model = self.model;
         let part = model.parts.get(occ.part)?;
         self.count += 1;
         let mut node = Node::new();
-        node.name = occ.name.clone().or_else(|| part.name.clone());
+        node.name = occ
+            .name
+            .as_deref()
+            .or(part.name.as_deref())
+            .and_then(|n| self.text(n));
         if occ.transform != oxideav_ifc::Transform::IDENTITY {
             node.transform = NodeTransform::Matrix(matrix(&occ.transform, self.factor));
         }
@@ -306,9 +434,9 @@ impl SceneBuilder<'_> {
             occ_path.push([p, occ.id.unwrap_or(p)]);
         }
         node.mesh = self.mesh_for(occ.part, occ_path);
-        if let Some(pid) = &part.product_id {
+        if let Some(pid) = part.product_id.as_deref().and_then(|p| self.text(p)) {
             node.extras
-                .insert("step:product_id".into(), Json::String(pid.clone()));
+                .insert("step:product_id".into(), Json::String(pid));
         }
         if let Some(d) = part.definition {
             node.extras
@@ -338,20 +466,13 @@ impl SceneBuilder<'_> {
 fn split_by_colour(
     shape: &crate::model::Shape,
     factor: f64,
-    overrides: &[Override],
+    overrides: &HashMap<u64, Rgba>,
 ) -> Vec<(Option<Rgba>, Primitive)> {
     let mesh = &shape.mesh;
-    let whole = overrides
-        .iter()
-        .find(|(item, _)| *item == shape.item)
-        .map(|&(_, c)| c);
+    let whole = overrides.get(&shape.item).copied();
     let colour_at = |i: usize| -> Option<Rgba> {
         let face = shape.triangle_faces.get(i).copied();
-        if let Some(c) = overrides
-            .iter()
-            .find(|(item, _)| Some(*item) == face)
-            .map(|&(_, c)| c)
-        {
+        if let Some(c) = face.and_then(|f| overrides.get(&f)).copied() {
             return Some(c);
         }
         if whole.is_some() {
@@ -364,13 +485,17 @@ fn split_by_colour(
             .flatten()
             .or(shape.colour)
     };
+    // Groups in first-use order; the index keeps a shape with one
+    // colour per face linear.
     let mut groups: Vec<(Option<Rgba>, Vec<usize>)> = Vec::new();
+    let mut group_of: HashMap<Option<[u32; 4]>, usize> = HashMap::new();
     for i in 0..mesh.triangles.len() {
         let c = colour_at(i);
-        match groups.iter_mut().find(|(gc, _)| *gc == c) {
-            Some((_, v)) => v.push(i),
-            None => groups.push((c, vec![i])),
-        }
+        let g = *group_of.entry(c.map(colour_key)).or_insert_with(|| {
+            groups.push((c, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(i);
     }
     let mut out = Vec::with_capacity(groups.len());
     for (c, tris) in groups {

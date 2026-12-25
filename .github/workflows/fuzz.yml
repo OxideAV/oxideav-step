@@ -3,9 +3,11 @@ name: Fuzz
 # Daily fuzz run for the cargo-fuzz harnesses under fuzz/. The shared
 # workflow auto-discovers the targets from fuzz/fuzz_targets/*.rs and
 # splits the 30-minute total budget evenly across them. Current
-# target: read_step (an arbitrary byte string through the whole reader —
+# targets: read_step (an arbitrary byte string through the whole reader —
 # physical-file parser, EXPRESS typing, product structure, B-rep and
-# tessellated geometry meshing, styling).
+# tessellated geometry meshing, styling) and decode_scene (the same
+# bytes through the registry decoder: the reader plus the model → scene
+# mapping).
 
 on:
   schedule:

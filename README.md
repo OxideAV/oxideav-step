@@ -57,6 +57,14 @@ tolerance (fraction of each representation's bounding-box diagonal,
 default `1e-3`), optional `absolute` tolerance in metres, and
 `max_angle` (radians per mesh edge, default `2π/32`).
 
+Limits: `ReadOptions::parse_limits` (input size, instance count,
+nesting, string length) and `ReadOptions::geometry_limits`
+(`max_triangles`, `max_curve_samples`, `max_nodes` for the scene). On
+top of these the reader meters its own work against an allowance
+proportional to the file size, so a small file that references the same
+instances over and over is refused with `Error::LimitExceeded` instead
+of being expanded.
+
 Build with `default-features = false` for the std-only reader
 (`read_step` / `StepModel`, no `oxideav-core` / `oxideav-mesh3d`).
 

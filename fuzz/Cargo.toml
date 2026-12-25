@@ -10,13 +10,27 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
+# `registry` for the `decode_scene` target (the `Mesh3DDecoder` front
+# end and the model → scene mapping).
 [dependencies.oxideav-step]
 path = ".."
+default-features = false
+features = ["registry"]
+
+[dependencies.oxideav-mesh3d]
+version = "0.0"
 default-features = false
 
 [[bin]]
 name = "read_step"
 path = "fuzz_targets/read_step.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_scene"
+path = "fuzz_targets/decode_scene.rs"
 test = false
 doc = false
 bench = false

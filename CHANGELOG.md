@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fuzz harness: `StepLimits` is built with `Default` + `with_*` (the record is `#[non_exhaustive]` since `oxideav-ifc` 0.0.5), so the scheduled fuzz job builds again.
+- Hostile input, reader: a small file that names the same instances over and over could keep the reader busy for a time (and a warning list) unrelated to its size — a style list naming one nested style assignment several times at each of 12 levels never finished; a shell, face or bound listed many times, nested tessellated shells or composite curves fanning out, and many representations sharing one large shell grew polynomially. Geometry and structure work is now metered against an allowance proportional to the file size (instances + parameter values); a read that exceeds it fails with `Error::LimitExceeded`. The colour look-up of one styled item visits at most 256 style entities.
+- Hostile input, reader: the warning list is capped (1000 entries plus a closing note); layer names, item / product / occurrence names copied per use are metered; a mesher holds at most three vertices per budgeted triangle.
+- A boundary loop whose triangulation the remaining allowance cannot cover (the cost is metered by the square of the loop's vertex count) is skipped with a warning instead of stalling the read.
+- Hostile input, scene mapping: per-occurrence colour variants are capped (20 M triangles of recoloured mesh copies; a cap on the matching work), names copied into nodes are capped at 256 MiB; when a cap drops overrides the scene extras carry `step:colour_overrides_dropped`, and `step:nodes_truncated` when the node cap cut the assembly.
+
+### Changed
+
+- Scene mapping: a shape with one colour per face is split into primitives in linear time (was quadratic in the number of colours: 220 ms → 16 ms for 32 000 colours); context-dependent colours are matched through an index instead of a scan per node, and the part's face set is built once (a 2 M-node assembly with 20 000 context colours: 40 s → 0.34 s).
+- A `coordinates_list` shared by several tessellated items of a representation is parsed once; representation-context units are resolved once per context; a curve that failed to resolve is not retried.
+
+### Added
+
+- `GeometryLimits::max_nodes` / `with_max_nodes` (default 2 000 000, the previous fixed cap) and `scene_from_model_with(model, &limits)`; `StepDecoder` applies the limit of its options.
+- Fuzz target `decode_scene` (the registry decoder: reader + model → scene mapping).
+
 ## [0.0.2](https://github.com/OxideAV/oxideav-step/compare/v0.0.1...v0.0.2) - 2026-11-07
 
 ### Other
