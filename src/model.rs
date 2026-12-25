@@ -32,9 +32,9 @@ use oxideav_ifc::{
 };
 
 use crate::error::{Error, Result};
-use crate::geom::brep::{BrepMesher, is_brep_item};
+use crate::geom::brep::{BrepMesher, is_brep_item, push_warning};
 use crate::geom::tessellated::{TessMesher, is_tessellated_item};
-use crate::geom::{Geo, GeometryLimits, Tolerance, invert, rescale_translation};
+use crate::geom::{Geo, GeometryLimits, Tolerance, WorkBudget, invert, rescale_translation};
 use crate::schema::{ApSchema, Entity};
 use crate::style::{Rgba, Styles};
 use crate::units::{ContextUnits, context_units};
@@ -207,6 +207,7 @@ pub fn model_from_file(step: &StepFile, opts: &ReadOptions) -> Result<StepModel>
     let mut b = Builder::new(step, opts);
     b.index();
     b.build()?;
+    b.check_work()?;
     let roots = std::mem::take(&mut b.roots);
     if b.parts.iter().all(|p| p.shapes.is_empty()) {
         return Err(Error::NoGeometry(
@@ -219,7 +220,9 @@ pub fn model_from_file(step: &StepFile, opts: &ReadOptions) -> Result<StepModel>
     }
     let mut warnings = b.warnings;
     for kw in &b.unsupported {
-        warnings.push(format!("unsupported representation item `{kw}` skipped"));
+        push_warning(&mut warnings, || {
+            format!("unsupported representation item `{kw}` skipped")
+        });
     }
     Ok(StepModel {
         schema: ApSchema::of_file(step),
@@ -270,7 +273,16 @@ struct Builder<'a> {
     warnings: Vec<String>,
     unsupported: BTreeSet<String>,
     triangles: usize,
+    /// Mesh vertices kept so far.
+    vertices: usize,
+    /// Resolved units per representation context.
+    units: HashMap<u64, ContextUnits>,
+    /// The geometry / structure work meter of this read.
+    work: WorkBudget,
 }
+
+/// Distinct unsupported item keywords reported.
+const MAX_UNSUPPORTED: usize = 64;
 
 const MAX_PARTS: usize = 1_000_000;
 
@@ -293,7 +305,33 @@ impl<'a> Builder<'a> {
             warnings: Vec::new(),
             unsupported: BTreeSet::new(),
             triangles: 0,
+            vertices: 0,
+            units: HashMap::new(),
+            work: WorkBudget::for_file(step),
         }
+    }
+
+    /// Fail the read once the work budget is exhausted.
+    fn check_work(&self) -> Result<()> {
+        if self.work.exhausted() {
+            return Err(Error::LimitExceeded(
+                "geometry work budget exhausted (the file references the same \
+                 instances too many times for its size)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn warn(&mut self, msg: impl FnOnce() -> String) {
+        push_warning(&mut self.warnings, msg);
+    }
+
+    /// An owned copy of a file string, metered: one instance's name can
+    /// be copied once per shape / part / occurrence that refers to it.
+    fn text(&self, s: Option<&str>) -> Option<String> {
+        let s = s.filter(|s| !s.is_empty())?;
+        self.work.charge(s.len()).then(|| s.to_string())
     }
 
     fn entity(&self, id: u64) -> Option<Entity<'a>> {
@@ -371,13 +409,17 @@ impl<'a> Builder<'a> {
     /// through plain shape-representation relationships.
     fn rep_group(&self, start: &[u64]) -> Vec<u64> {
         let mut seen: Vec<u64> = Vec::new();
+        let mut visited: HashSet<u64> = HashSet::new();
         let mut stack: Vec<u64> = start.to_vec();
         while let Some(r) = stack.pop() {
-            if seen.contains(&r) || seen.len() > 4096 {
+            if seen.len() > 4096 || !visited.insert(r) {
                 continue;
             }
             seen.push(r);
             if let Some(ls) = self.links.get(&r) {
+                if !self.work.charge(1 + ls.len()) {
+                    break;
+                }
                 for &n in ls {
                     // Do not wander into another product's representations.
                     let other = self
@@ -395,12 +437,18 @@ impl<'a> Builder<'a> {
         seen
     }
 
-    fn context_units_of(&self, rep: u64) -> ContextUnits {
+    fn context_units_of(&mut self, rep: u64) -> ContextUnits {
         match self
             .entity(rep)
             .and_then(|e| e.reference("context_of_items"))
         {
-            Some(ctx) => context_units(self.step, ctx),
+            Some(ctx) => {
+                let step = self.step;
+                *self
+                    .units
+                    .entry(ctx)
+                    .or_insert_with(|| context_units(step, ctx))
+            }
             None => ContextUnits::default(),
         }
     }
@@ -431,6 +479,7 @@ impl<'a> Builder<'a> {
         }
         for &p in &roots {
             let idx = self.part_for(PartKey::Definition(p), 0)?;
+            self.check_work()?;
             if self.subtree_has_geometry(idx) {
                 self.roots.push(Occurrence {
                     part: idx,
@@ -468,6 +517,7 @@ impl<'a> Builder<'a> {
                     covered.insert(g);
                 }
                 let idx = self.part_for(PartKey::Representation(r), 0)?;
+                self.check_work()?;
                 if self.subtree_has_geometry(idx) {
                     self.roots.push(Occurrence {
                         part: idx,
@@ -508,6 +558,9 @@ impl<'a> Builder<'a> {
             if !p.shapes.is_empty() {
                 return true;
             }
+            if !self.work.charge(1 + p.children.len()) {
+                return false;
+            }
             stack.extend(p.children.iter().map(|c| c.part));
         }
         false
@@ -543,11 +596,7 @@ impl<'a> Builder<'a> {
             PartKey::Representation(rep) => {
                 let part = Part {
                     representation: Some(rep),
-                    name: self
-                        .entity(rep)
-                        .and_then(|e| e.string("name"))
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
+                    name: self.text(self.entity(rep).and_then(|e| e.string("name"))),
                     ..Part::default()
                 };
                 (self.rep_group(&[rep]), part)
@@ -556,6 +605,7 @@ impl<'a> Builder<'a> {
         let mut mapped: Vec<(u64, u64)> = Vec::new();
         for &r in &reps {
             let (shapes, maps) = self.mesh_representation(r);
+            self.check_work()?;
             part.shapes.extend(shapes);
             mapped.extend(maps.into_iter().map(|m| (r, m)));
         }
@@ -568,13 +618,15 @@ impl<'a> Builder<'a> {
                     part.children.push(occ);
                 }
                 Ok(None) => {}
-                Err(e) => self.warnings.push(format!("mapped item #{item}: {e}")),
+                Err(e) => self.warn(|| format!("mapped item #{item}: {e}")),
             }
+            self.check_work()?;
         }
         // Assembly usages.
         if let PartKey::Definition(pd) = key {
             let usages = self.nauo.get(&pd).cloned().unwrap_or_default();
             for (usage, child) in usages {
+                self.check_work()?;
                 let child_reps =
                     self.rep_group(&self.reps_of_pd.get(&child).cloned().unwrap_or_default());
                 let placed_by = self.cdsr.get(&usage).copied();
@@ -582,9 +634,11 @@ impl<'a> Builder<'a> {
                     Some(rel) => match self.usage_transform(rel, &reps, &child_reps) {
                         Some(t) => t,
                         None => {
-                            self.warnings.push(format!(
-                                "assembly usage #{usage}: transformation not resolved, identity used"
-                            ));
+                            self.warn(|| {
+                                format!(
+                                    "assembly usage #{usage}: transformation not resolved, identity used"
+                                )
+                            });
                             Transform::IDENTITY
                         }
                     },
@@ -598,14 +652,12 @@ impl<'a> Builder<'a> {
                 };
                 let child_idx = self.part_for(PartKey::Definition(child), depth + 1)?;
                 let e = self.entity(usage);
-                let name = e
-                    .and_then(|e| {
-                        e.string("reference_designator")
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| e.string("id").filter(|s| !s.is_empty()))
-                            .or_else(|| e.string("name").filter(|s| !s.is_empty()))
-                    })
-                    .map(str::to_string);
+                let name = self.text(e.and_then(|e| {
+                    e.string("reference_designator")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| e.string("id").filter(|s| !s.is_empty()))
+                        .or_else(|| e.string("name").filter(|s| !s.is_empty()))
+                }));
                 part.children.push(Occurrence {
                     part: child_idx,
                     id: Some(usage),
@@ -628,7 +680,11 @@ impl<'a> Builder<'a> {
             shells.push(o);
         }
         for key in ["sbsm_boundary", "fbsm_faces"] {
-            for v in e.list(key).unwrap_or(&[]) {
+            let list = e.list(key).unwrap_or(&[]);
+            if !self.work.charge(list.len()) {
+                return None;
+            }
+            for v in list {
                 if let Some(id) = v.as_reference() {
                     shells.push(id);
                 }
@@ -644,14 +700,14 @@ impl<'a> Builder<'a> {
         let pde = self.entity(pd)?;
         let pdf = self.entity(pde.reference("formation")?)?;
         let prod = self.entity(pdf.reference("of_product")?)?;
-        let s = |n: &str| prod.string(n).filter(|s| !s.is_empty()).map(str::to_string);
+        let s = |n: &str| self.text(prod.string(n));
         Some((s("id"), s("name").or_else(|| s("id"))))
     }
 
     /// The child-to-parent transform of an assembly usage from its
     /// representation relationship (model units).
     fn usage_transform(
-        &self,
+        &mut self,
         rel: u64,
         parent_reps: &[u64],
         child_reps: &[u64],
@@ -753,10 +809,7 @@ impl<'a> Builder<'a> {
             None => PartKey::Representation(child_rep),
         };
         let part = self.part_for(key, depth + 1)?;
-        let name = e
-            .string("name")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let name = self.text(e.string("name"));
         Ok(Some((
             Occurrence {
                 part,
@@ -777,15 +830,27 @@ impl<'a> Builder<'a> {
         let Some(e) = self.entity(rep) else {
             return (shapes, mapped);
         };
-        let items: Vec<u64> = e
-            .list("items")
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(Value::as_reference)
-            .collect();
+        let listed = e.list("items").unwrap_or(&[]);
+        if !self.work.charge(1 + listed.len()) {
+            return (shapes, mapped);
+        }
+        let items: Vec<u64> = listed.iter().filter_map(Value::as_reference).collect();
+        if self.triangles > self.opts.geometry_limits.max_triangles {
+            // The triangle budget is spent: keep the structure (mapped
+            // items place sub-assemblies) but mesh nothing more.
+            for item in items {
+                if self.entity(item).is_some_and(|e| e.is_a("MAPPED_ITEM")) {
+                    mapped.push(item);
+                }
+            }
+            return (shapes, mapped);
+        }
         let units = self.context_units_of(rep);
         let factor = units.length_metres / self.unit_metres;
-        let diag = bbox_diagonal(self.step, rep);
+        let diag = bbox_diagonal(self.step, rep, &self.work);
+        if self.work.exhausted() {
+            return (shapes, mapped);
+        }
         let tol = match self.opts.tolerance.absolute {
             Some(t) if t > 0.0 => t / units.length_metres,
             _ => (diag * self.opts.tolerance.relative).max(units.uncertainty.unwrap_or(0.0)),
@@ -802,9 +867,13 @@ impl<'a> Builder<'a> {
             tol,
             self.opts.tolerance.max_angle,
             self.opts.geometry_limits,
-        );
+        )
+        .with_work(self.work.clone());
         geo.size = diag;
         for item in items {
+            if self.work.exhausted() {
+                break;
+            }
             if !self.opts.keep_invisible && self.styles.hidden.contains(&item) {
                 continue;
             }
@@ -819,13 +888,19 @@ impl<'a> Builder<'a> {
                 let mut m = BrepMesher::new(&mut geo);
                 let r = m.item(item);
                 let warnings = std::mem::take(&mut m.warnings);
-                self.warnings.extend(warnings);
+                for w in warnings {
+                    push_warning(&mut self.warnings, || w);
+                }
                 r.map(|()| m.finish())
             } else if is_tessellated_item(&geo, item) {
                 let mut t = TessMesher::new();
-                t.item(&geo, item).map(|()| t.finish())
+                t.item(&mut geo, item).map(|()| t.finish())
             } else {
-                if !ie.is_a("PLACEMENT") && !ie.is_a("STYLED_ITEM") {
+                if !ie.is_a("PLACEMENT")
+                    && !ie.is_a("STYLED_ITEM")
+                    && self.unsupported.len() < MAX_UNSUPPORTED
+                    && !self.unsupported.contains(&ie.inst.keyword)
+                {
                     self.unsupported.insert(ie.inst.keyword.clone());
                 }
                 continue;
@@ -833,8 +908,9 @@ impl<'a> Builder<'a> {
             let bm = match meshed {
                 Ok(m) => m,
                 Err(err) => {
-                    self.warnings
-                        .push(format!("item #{item}: {}", crate::geom::describe(&err)));
+                    push_warning(&mut self.warnings, || {
+                        format!("item #{item}: {}", crate::geom::describe(&err))
+                    });
                     continue;
                 }
             };
@@ -842,9 +918,12 @@ impl<'a> Builder<'a> {
                 continue;
             }
             self.triangles += bm.mesh.triangles.len();
-            if self.triangles > self.opts.geometry_limits.max_triangles {
-                self.warnings
-                    .push("triangle budget exhausted; remaining geometry skipped".into());
+            self.vertices += bm.mesh.positions.len();
+            let max = self.opts.geometry_limits.max_triangles;
+            if self.triangles > max || self.vertices / 3 > max.saturating_add(4096) {
+                push_warning(&mut self.warnings, || {
+                    "triangle budget exhausted; remaining geometry skipped".into()
+                });
                 break;
             }
             let mut mesh = bm.mesh;
@@ -897,17 +976,18 @@ impl<'a> Builder<'a> {
                     triangle_faces = faces;
                 }
             }
+            let layers = match self.styles.layers.get(&item) {
+                Some(l) if self.work.charge(l.iter().map(|s| 1 + s.len()).sum()) => l.clone(),
+                _ => Vec::new(),
+            };
             shapes.push(Shape {
                 item,
-                name: ie
-                    .string("name")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                name: self.text(ie.string("name")),
                 mesh,
                 colour,
                 triangle_colours,
                 triangle_faces,
-                layers: self.styles.layers.get(&item).cloned().unwrap_or_default(),
+                layers,
             });
         }
         (shapes, mapped)
@@ -915,10 +995,17 @@ impl<'a> Builder<'a> {
 }
 
 /// Bounding-box diagonal of every Cartesian point reachable from `id`.
-fn bbox_diagonal(step: &StepFile, id: u64) -> f64 {
+///
+/// The walk is metered on `work`: several representations can each
+/// reach the same large sub-graph.
+fn bbox_diagonal(step: &StepFile, id: u64, work: &WorkBudget) -> f64 {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for r in step.reachable_from(id) {
+    let reached = step.reachable_from(id);
+    if !work.charge(reached.len()) {
+        return 0.0;
+    }
+    for r in reached {
         let Some(e) = Entity::get(step, r) else {
             continue;
         };

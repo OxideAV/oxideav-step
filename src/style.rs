@@ -57,6 +57,16 @@ pub struct Styles {
 
 const MAX_STYLE_DEPTH: usize = 12;
 
+/// Style entities one styled item may visit while its colour is looked
+/// up. A real chain is under ten entities long; the cap stops style
+/// lists that name the same nested assignment over and over (the walk
+/// would otherwise grow exponentially with the nesting depth).
+const MAX_STYLE_STEPS: usize = 256;
+
+/// Total bytes of layer names the layer table may hold (a name is
+/// copied once per item its layer is assigned to).
+const MAX_LAYER_BYTES: usize = 64 << 20;
+
 impl Styles {
     /// Collect every `styled_item`, `invisibility` and
     /// `presentation_layer_assignment` of the file.
@@ -78,14 +88,18 @@ impl Styles {
         // Context-dependent over-riding styles apply to one assembly
         // occurrence only; they are not mapped onto shared geometry.
         let mut overriding: Vec<(u64, Rgba)> = Vec::new();
+        let mut layer_bytes = 0usize;
         for inst in step.instances.values() {
             let e = Entity { inst };
             if e.is_a("PRESENTATION_LAYER_ASSIGNMENT") {
-                let name = e.string("name").unwrap_or("").to_string();
+                let name = e.string("name").unwrap_or("");
                 let hide = invisible_layers.contains(&inst.id);
                 for v in e.list("assigned_items").unwrap_or(&[]) {
                     if let Some(id) = v.as_reference() {
-                        out.layers.entry(id).or_default().push(name.clone());
+                        layer_bytes = layer_bytes.saturating_add(name.len());
+                        if layer_bytes <= MAX_LAYER_BYTES {
+                            out.layers.entry(id).or_default().push(name.to_string());
+                        }
                         if hide {
                             out.hidden.insert(id);
                         }
@@ -137,22 +151,31 @@ impl Styles {
 fn styled_colour(step: &StepFile, e: Entity<'_>) -> Option<Rgba> {
     let mut found: Option<[f32; 3]> = None;
     let mut alpha: f32 = 1.0;
+    let mut steps = MAX_STYLE_STEPS;
     for s in e.list("styles").unwrap_or(&[]) {
-        walk(step, s, 0, &mut found, &mut alpha);
+        walk(step, s, 0, &mut steps, &mut found, &mut alpha);
     }
     found.map(|c| [c[0], c[1], c[2], alpha])
 }
 
 /// Depth-first over the style selects, picking up the first surface
 /// colour and any transparency.
-fn walk(step: &StepFile, v: &Value, depth: usize, found: &mut Option<[f32; 3]>, alpha: &mut f32) {
-    if depth > MAX_STYLE_DEPTH {
+fn walk(
+    step: &StepFile,
+    v: &Value,
+    depth: usize,
+    steps: &mut usize,
+    found: &mut Option<[f32; 3]>,
+    alpha: &mut f32,
+) {
+    if depth > MAX_STYLE_DEPTH || *steps == 0 {
         return;
     }
+    *steps -= 1;
     let Some(e) = v.as_reference().and_then(|id| Entity::get(step, id)) else {
         if let Some(items) = v.as_list() {
             for it in items {
-                walk(step, it, depth + 1, found, alpha);
+                walk(step, it, depth + 1, steps, found, alpha);
             }
         }
         return;
@@ -160,19 +183,19 @@ fn walk(step: &StepFile, v: &Value, depth: usize, found: &mut Option<[f32; 3]>, 
     let next = |name: &str| e.attr(name);
     if e.is_a("PRESENTATION_STYLE_ASSIGNMENT") || e.is_a("SURFACE_SIDE_STYLE") {
         for s in e.list("styles").unwrap_or(&[]) {
-            walk(step, s, depth + 1, found, alpha);
+            walk(step, s, depth + 1, steps, found, alpha);
         }
     } else if e.is_a("SURFACE_STYLE_USAGE") {
         if let Some(s) = next("style") {
-            walk(step, s, depth + 1, found, alpha);
+            walk(step, s, depth + 1, steps, found, alpha);
         }
     } else if e.is_a("SURFACE_STYLE_FILL_AREA") {
         if let Some(s) = next("fill_area") {
-            walk(step, s, depth + 1, found, alpha);
+            walk(step, s, depth + 1, steps, found, alpha);
         }
     } else if e.is_a("FILL_AREA_STYLE") {
         for s in e.list("fill_styles").unwrap_or(&[]) {
-            walk(step, s, depth + 1, found, alpha);
+            walk(step, s, depth + 1, steps, found, alpha);
         }
     } else if e.is_a("FILL_AREA_STYLE_COLOUR") {
         if found.is_none() {
@@ -183,6 +206,10 @@ fn walk(step: &StepFile, v: &Value, depth: usize, found: &mut Option<[f32; 3]>, 
             *found = next("surface_colour").and_then(|c| colour(step, c, depth + 1));
         }
         for p in e.list("properties").unwrap_or(&[]) {
+            if *steps == 0 {
+                break;
+            }
+            *steps -= 1;
             if let Some(pe) = p.as_reference().and_then(|id| Entity::get(step, id))
                 && pe.is_a("SURFACE_STYLE_TRANSPARENT")
                 && let Some(t) = pe.number("transparency")

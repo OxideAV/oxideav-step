@@ -151,6 +151,7 @@ fn swept_points(geo: &Geo<'_>, c: &Curve) -> GResult<(Vec<[f64; 3]>, bool)> {
         .domain()
         .ok_or_else(|| GeometryError::Unsupported("unbounded swept curve".into()))?;
     let pts = c.sample_points(a, b, geo.tol, geo.max_angle, geo.limits.max_curve_samples);
+    geo.charge(pts.len())?;
     let closed = c.period().is_some();
     Ok((pts, closed))
 }
@@ -281,6 +282,7 @@ fn bspline_surface(geo: &Geo<'_>, e: Entity<'_>) -> GResult<Surface> {
         .ok_or(GeometryError::BadProfile)?;
     let mut control: Vec<Vec<[f64; 3]>> = Vec::with_capacity(rows.len());
     let mut total = 0usize;
+    geo.charge(rows.len())?;
     for r in rows {
         let cols = r.as_list().ok_or(GeometryError::BadProfile)?;
         total += cols.len();
@@ -297,7 +299,9 @@ fn bspline_surface(geo: &Geo<'_>, e: Entity<'_>) -> GResult<Surface> {
     let weights: Option<Vec<Vec<f64>>> = if e.is_a("RATIONAL_B_SPLINE_SURFACE") {
         let w = e.list("weights_data").ok_or(GeometryError::BadProfile)?;
         let mut out = Vec::with_capacity(w.len());
+        geo.charge(w.len())?;
         for r in w {
+            geo.charge(r.as_list().map_or(0, <[_]>::len))?;
             out.push(real_list(r.as_list())?);
         }
         Some(out)

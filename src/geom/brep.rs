@@ -35,6 +35,25 @@ use super::{GResult, Geo, cross, dist, dot, sub, surface};
 /// Nesting bound for oriented-edge / subedge / oriented-face chains.
 const MAX_TOPO_DEPTH: usize = 16;
 
+/// Loop vertices squared per unit of work charged for triangulating a
+/// face.
+const TRIANGULATION_WORK_DIVISOR: usize = 128;
+
+/// Vertices a mesher may hold beyond three per budgeted triangle.
+const MAX_SPARE_VERTICES: usize = 4096;
+
+/// Most warnings one list keeps; one closing note follows the last.
+pub const MAX_WARNINGS: usize = 1000;
+
+/// Append a warning to a capped list.
+pub fn push_warning(list: &mut Vec<String>, msg: impl FnOnce() -> String) {
+    match list.len().cmp(&MAX_WARNINGS) {
+        core::cmp::Ordering::Less => list.push(msg()),
+        core::cmp::Ordering::Equal => list.push("further warnings suppressed".into()),
+        core::cmp::Ordering::Greater => {}
+    }
+}
+
 /// The meshed result of one or more B-rep items.
 #[derive(Debug, Clone, Default)]
 pub struct BrepMesh {
@@ -90,12 +109,23 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
     }
 
     fn budget(&self) -> GResult<()> {
-        if self.m.triangle_count() > self.geo.limits.max_triangles {
+        let max = self.geo.limits.max_triangles;
+        // A mesh of `max` triangles uses at most three vertices each;
+        // more than that are sampled boundary points no triangle can use.
+        if self.m.triangle_count() > max
+            || self.m.positions().len() > max.saturating_mul(3).saturating_add(MAX_SPARE_VERTICES)
+        {
             return Err(GeometryError::Unsupported(
                 "tessellation triangle budget exhausted".into(),
             ));
         }
-        Ok(())
+        self.geo.charge(1)
+    }
+
+    /// Record a non-fatal problem (the list is capped: a hostile file
+    /// can make every face of a huge shell fail).
+    fn warn(&mut self, msg: impl FnOnce() -> String) {
+        push_warning(&mut self.warnings, msg);
     }
 
     /// Mesh one topological representation item (solid, surface model,
@@ -110,6 +140,7 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
             if e.is_a("BREP_WITH_VOIDS")
                 && let Some(voids) = e.list("voids")
             {
+                self.geo.charge(voids.len())?;
                 for v in voids {
                     let Some(vid) = v.as_reference() else {
                         continue;
@@ -122,7 +153,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
             return Ok(());
         }
         if e.is_a("SHELL_BASED_SURFACE_MODEL") {
-            for s in e.list("sbsm_boundary").unwrap_or(&[]) {
+            let shells = e.list("sbsm_boundary").unwrap_or(&[]);
+            self.geo.charge(shells.len())?;
+            for s in shells {
                 if let Some(sid) = s.as_reference() {
                     self.shell(sid, false, 0)?;
                 }
@@ -130,7 +163,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
             return Ok(());
         }
         if e.is_a("FACE_BASED_SURFACE_MODEL") {
-            for s in e.list("fbsm_faces").unwrap_or(&[]) {
+            let sets = e.list("fbsm_faces").unwrap_or(&[]);
+            self.geo.charge(sets.len())?;
+            for s in sets {
                 if let Some(sid) = s.as_reference() {
                     self.shell(sid, false, 0)?;
                 }
@@ -179,13 +214,14 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         }
         let faces = e.list("cfs_faces").ok_or(GeometryError::BadCoordinates)?;
         for f in faces {
+            // Also stops the shell once the work budget is spent (every
+            // remaining face would fail and only add a warning).
+            self.budget()?;
             let Some(fid) = f.as_reference() else {
                 continue;
             };
-            self.budget()?;
             if let Err(err) = self.face(fid, flip, 0) {
-                self.warnings
-                    .push(format!("face #{fid} skipped: {}", super::describe(&err)));
+                self.warn(|| format!("face #{fid} skipped: {}", super::describe(&err)));
             }
         }
         Ok(())
@@ -217,8 +253,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         };
         let same_sense = e.logical("same_sense").unwrap_or(true);
         let bounds = e.list("bounds").ok_or(GeometryError::BadCoordinates)?;
-        let mut loops: Vec<(Vec<u32>, bool)> = Vec::with_capacity(bounds.len());
+        let mut loops: Vec<(Vec<u32>, bool)> = Vec::new();
         for b in bounds {
+            self.budget()?;
             let Some(bid) = b.as_reference() else {
                 continue;
             };
@@ -235,10 +272,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.warnings.push(format!(
-                        "face #{id}: loop #{lid} skipped: {}",
-                        super::describe(&err)
-                    ));
+                    self.warn(|| {
+                        format!("face #{id}: loop #{lid} skipped: {}", super::describe(&err))
+                    });
                 }
             }
         }
@@ -268,6 +304,20 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         };
         let outer = loops.remove(outer_idx).0;
         let holes: Vec<Vec<u32>> = loops.into_iter().map(|(l, _)| l).collect();
+        // Triangulating a loop can cost the square of its vertex count
+        // (measured on comb-shaped polygons; many small holes stay
+        // linear). Meter it; a face the remaining budget cannot cover is
+        // skipped (the caller reports it) instead of stalling the read.
+        let cost = core::iter::once(&outer)
+            .chain(&holes)
+            .fold(0usize, |acc, l| {
+                acc.saturating_add(l.len().saturating_mul(l.len()) / TRIANGULATION_WORK_DIVISOR)
+            });
+        if !self.geo.afford(cost) {
+            return Err(GeometryError::Unsupported(
+                "boundary loop too large to triangulate within the work budget".into(),
+            ));
+        }
 
         let tag = self.faces.len() as u32;
         self.faces.push(id);
@@ -331,7 +381,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         }
         let mut out: Vec<u32> = Vec::new();
         if e.is_a("POLY_LOOP") {
-            for p in e.list("polygon").ok_or(GeometryError::BadCoordinates)? {
+            let polygon = e.list("polygon").ok_or(GeometryError::BadCoordinates)?;
+            self.geo.charge(polygon.len())?;
+            for p in polygon {
                 let pid = p.as_reference().ok_or(GeometryError::BadCoordinates)?;
                 let v = match self.point.get(&pid) {
                     Some(&v) => v,
@@ -348,6 +400,7 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
             for ed in e.list("edge_list").ok_or(GeometryError::BadCoordinates)? {
                 let eid = ed.as_reference().ok_or(GeometryError::BadCoordinates)?;
                 let mut run = self.edge_run(eid, 0)?;
+                self.geo.charge(1 + run.len())?;
                 // Chain head-to-tail; tolerate an edge listed backwards.
                 if let Some(&last) = out.last()
                     && run.first() != Some(&last)
@@ -437,6 +490,7 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
                 .reference("parent_edge")
                 .ok_or(GeometryError::BadCoordinates)?;
             let prun = self.edge_run(parent, depth + 1)?;
+            self.geo.charge(prun.len())?;
             let pos: Vec<[f64; 3]> = prun
                 .iter()
                 .map(|&v| self.m.position(v).unwrap_or_default())
@@ -536,7 +590,9 @@ fn edge_interior(
 
 fn interior_points(geo: &Geo<'_>, curve: &Curve, t0: f64, t1: f64) -> Vec<[f64; 3]> {
     let ts = curve.sample(t0, t1, geo.tol, geo.max_angle, geo.limits.max_curve_samples);
-    if ts.len() <= 2 {
+    // Past the budget the samples are dropped: the edge degrades to a
+    // chord and the next metered step ends the item.
+    if ts.len() <= 2 || geo.charge(ts.len()).is_err() {
         return Vec::new();
     }
     ts[1..ts.len() - 1].iter().map(|&t| curve.eval(t)).collect()

@@ -13,6 +13,7 @@ pub mod curve;
 pub mod surface;
 pub mod tessellated;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -82,6 +83,10 @@ pub struct GeometryLimits {
     pub max_triangles: usize,
     /// Samples one curve run may produce.
     pub max_curve_samples: usize,
+    /// Scene nodes the assembly structure may expand into when the model
+    /// is mapped onto a scene (a sub-assembly used in several places
+    /// becomes one node per use, so nested sharing multiplies).
+    pub max_nodes: usize,
 }
 
 impl GeometryLimits {
@@ -98,6 +103,13 @@ impl GeometryLimits {
         self.max_curve_samples = v;
         self
     }
+
+    /// Set [`Self::max_nodes`].
+    #[must_use]
+    pub fn with_max_nodes(mut self, v: usize) -> Self {
+        self.max_nodes = v;
+        self
+    }
 }
 
 impl Default for GeometryLimits {
@@ -105,8 +117,121 @@ impl Default for GeometryLimits {
         Self {
             max_triangles: 40_000_000,
             max_curve_samples: 100_000,
+            max_nodes: 2_000_000,
         }
     }
+}
+
+/// A shared meter of the work one read may spend on resolving and
+/// meshing geometry.
+///
+/// A file can make the reader do far more work than its size suggests by
+/// referencing the same instance many times (a shell that lists one face
+/// a thousand times, nested collections that fan out at every level).
+/// Every instance fetched and every list entry walked is charged here;
+/// once the allowance is spent every further charge fails, so the read
+/// stops instead of running for a time unrelated to the input size.
+#[derive(Debug, Clone)]
+pub struct WorkBudget {
+    left: Rc<Cell<u64>>,
+    spent: Rc<Cell<bool>>,
+}
+
+impl WorkBudget {
+    /// A budget of `units` charges.
+    pub fn new(units: u64) -> Self {
+        Self {
+            left: Rc::new(Cell::new(units)),
+            spent: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// A budget that never runs out.
+    pub fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    /// The allowance for a parsed file: proportional to the number of
+    /// instances and parameter values it holds, so the time a read may
+    /// take stays linear in the input size.
+    pub fn for_file(step: &StepFile) -> Self {
+        fn values(v: &Value) -> u64 {
+            match v {
+                Value::List(items) => 1 + items.iter().map(values).sum::<u64>(),
+                Value::Typed { args, .. } => 1 + args.iter().map(values).sum::<u64>(),
+                _ => 1,
+            }
+        }
+        let mut size: u64 = 0;
+        for inst in step.instances.values() {
+            size += 1;
+            for a in inst
+                .args
+                .iter()
+                .chain(inst.parts.iter().flat_map(|p| &p.args))
+            {
+                size += values(a);
+            }
+        }
+        Self::new(Self::BASE.saturating_add(size.saturating_mul(Self::PER_VALUE)))
+    }
+
+    /// Allowance every file gets regardless of its size.
+    const BASE: u64 = 1_000_000;
+    /// Allowance per instance / parameter value of the file.
+    const PER_VALUE: u64 = 64;
+
+    /// Spend `units`; `false` when the budget is (now) exhausted.
+    pub fn charge(&self, units: usize) -> bool {
+        if self.spent.get() {
+            return false;
+        }
+        let left = self.left.get();
+        if left == u64::MAX {
+            return true;
+        }
+        match left.checked_sub(units as u64) {
+            Some(rest) => {
+                self.left.set(rest);
+                true
+            }
+            None => {
+                self.left.set(0);
+                self.spent.set(true);
+                false
+            }
+        }
+    }
+
+    /// Spend `units` if that much is left; otherwise leave the budget
+    /// untouched (the caller skips the one expensive step instead of
+    /// ending the read).
+    pub fn try_charge(&self, units: usize) -> bool {
+        if self.spent.get() {
+            return false;
+        }
+        let left = self.left.get();
+        if left == u64::MAX {
+            return true;
+        }
+        match left.checked_sub(units as u64) {
+            Some(rest) => {
+                self.left.set(rest);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True once a charge has failed.
+    pub fn exhausted(&self) -> bool {
+        self.spent.get()
+    }
+}
+
+/// The error a failed [`WorkBudget`] charge maps to.
+fn work_exhausted() -> GeometryError {
+    GeometryError::Unsupported("geometry work budget exhausted".into())
 }
 
 /// Geometry resolution context for one representation.
@@ -131,6 +256,11 @@ pub struct Geo<'a> {
     raw_surfaces: HashMap<u64, Rc<Surface>>,
     /// Surfaces whose resolution failed (do not retry).
     bad_surfaces: HashMap<u64, GeometryError>,
+    /// Curves whose resolution failed (do not retry).
+    bad_curves: HashMap<u64, GeometryError>,
+    /// Parsed `coordinates_list` point tables.
+    coords: HashMap<u64, Rc<Vec<[f64; 3]>>>,
+    work: WorkBudget,
 }
 
 impl<'a> Geo<'a> {
@@ -161,12 +291,67 @@ impl<'a> Geo<'a> {
             surfaces: HashMap::new(),
             raw_surfaces: HashMap::new(),
             bad_surfaces: HashMap::new(),
+            bad_curves: HashMap::new(),
+            coords: HashMap::new(),
+            work: WorkBudget::unlimited(),
         }
     }
 
-    /// The entity view of `id`.
+    /// Meter this context's work on `work` (shared with the caller).
+    #[must_use]
+    pub fn with_work(mut self, work: WorkBudget) -> Self {
+        self.work = work;
+        self
+    }
+
+    /// Charge `units` of work; an error once the budget is exhausted.
+    pub fn charge(&self, units: usize) -> GResult<()> {
+        if self.work.charge(units) {
+            Ok(())
+        } else {
+            Err(work_exhausted())
+        }
+    }
+
+    /// True once the work budget is exhausted.
+    pub fn exhausted(&self) -> bool {
+        self.work.exhausted()
+    }
+
+    /// Spend `units` of work if the budget still covers them (see
+    /// [`WorkBudget::try_charge`]).
+    pub fn afford(&self, units: usize) -> bool {
+        self.work.try_charge(units)
+    }
+
+    /// The entity view of `id` (one unit of work, plus one per partial
+    /// record of a complex instance).
     pub fn entity(&self, id: u64) -> GResult<Entity<'a>> {
-        Entity::get(self.step, id).ok_or(GeometryError::MissingInstance(id))
+        let e = Entity::get(self.step, id).ok_or(GeometryError::MissingInstance(id))?;
+        self.charge(1 + e.inst.parts.len())?;
+        Ok(e)
+    }
+
+    /// The (cached) point table of `coordinates_list` `id`.
+    pub fn coordinates(&mut self, id: u64) -> GResult<Rc<Vec<[f64; 3]>>> {
+        if let Some(c) = self.coords.get(&id) {
+            return Ok(c.clone());
+        }
+        let e = self.entity(id)?;
+        if !e.is_a("COORDINATES_LIST") {
+            return Err(GeometryError::BadCoordinates);
+        }
+        let rows = e
+            .list("position_coords")
+            .ok_or(GeometryError::BadCoordinates)?;
+        self.charge(rows.len())?;
+        let mut pts = Vec::with_capacity(rows.len());
+        for r in rows {
+            pts.push(coords3(r.as_list().ok_or(GeometryError::BadCoordinate)?)?);
+        }
+        let pts = Rc::new(pts);
+        self.coords.insert(id, pts.clone());
+        Ok(pts)
     }
 
     /// `CARTESIAN_POINT` coordinates (a 2-D point gets z = 0).
@@ -311,9 +496,24 @@ impl<'a> Geo<'a> {
         if let Some(c) = self.curves.get(&id) {
             return Ok(c.clone());
         }
-        let c = Rc::new(curve::resolve(self, id, 0)?);
-        self.curves.insert(id, c.clone());
-        Ok(c)
+        if let Some(e) = self.bad_curves.get(&id) {
+            return Err(e.clone());
+        }
+        match curve::resolve(self, id, 0) {
+            Ok(c) => {
+                let c = Rc::new(c);
+                self.curves.insert(id, c.clone());
+                Ok(c)
+            }
+            Err(e) => {
+                // A failure caused by the budget running out is not a
+                // property of the curve.
+                if !self.exhausted() {
+                    self.bad_curves.insert(id, e.clone());
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The (cached) face surface `id`, refined to the context's

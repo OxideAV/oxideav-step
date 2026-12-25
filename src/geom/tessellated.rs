@@ -17,11 +17,12 @@
 //!   closed tessellated solid stays watertight.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use oxideav_ifc::{GeometryError, TriMesh, Value};
 
 use super::brep::BrepMesh;
-use super::{GResult, Geo, coords3};
+use super::{GResult, Geo};
 use crate::schema::number;
 
 /// Accumulates tessellated items into one mesh.
@@ -31,7 +32,7 @@ pub struct TessMesher {
     triangles: Vec<[u32; 3]>,
     faces: Vec<u64>,
     vertex: HashMap<(u64, usize), u32>,
-    coords: HashMap<u64, Vec<[f64; 3]>>,
+    coords: HashMap<u64, Rc<Vec<[f64; 3]>>>,
 }
 
 const MAX_TESS_DEPTH: usize = 8;
@@ -54,17 +55,19 @@ impl TessMesher {
     }
 
     /// Mesh one tessellated item.
-    pub fn item(&mut self, geo: &Geo<'_>, id: u64) -> GResult<()> {
+    pub fn item(&mut self, geo: &mut Geo<'_>, id: u64) -> GResult<()> {
         self.item_depth(geo, id, 0)
     }
 
-    fn item_depth(&mut self, geo: &Geo<'_>, id: u64, depth: usize) -> GResult<()> {
+    fn item_depth(&mut self, geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<()> {
         if depth > MAX_TESS_DEPTH {
             return Err(GeometryError::BadCoordinates);
         }
         let e = geo.entity(id)?;
         if e.is_a("TESSELLATED_SOLID") || e.is_a("TESSELLATED_SHELL") {
-            for it in e.list("items").ok_or(GeometryError::BadCoordinates)? {
+            let items = e.list("items").ok_or(GeometryError::BadCoordinates)?;
+            geo.charge(items.len())?;
+            for it in items {
                 if let Some(fid) = it.as_reference() {
                     self.item_depth(geo, fid, depth + 1)?;
                 }
@@ -76,6 +79,21 @@ impl TessMesher {
                 .reference("coordinates")
                 .ok_or(GeometryError::BadCoordinates)?;
             let n = self.coordinates(geo, cid)?;
+            // Every index of the face is one unit of work.
+            let listed = |name: &str| -> usize {
+                e.list(name).map_or(0, |l| {
+                    l.len()
+                        + l.iter()
+                            .map(|v| v.as_list().map_or(0, <[_]>::len))
+                            .sum::<usize>()
+                })
+            };
+            geo.charge(
+                listed("pnindex")
+                    + listed("triangles")
+                    + listed("triangle_strips")
+                    + listed("triangle_fans"),
+            )?;
             let pn: Vec<usize> = match e.list("pnindex") {
                 Some(l) => l
                     .iter()
@@ -149,21 +167,13 @@ impl TessMesher {
         Err(GeometryError::Unsupported(e.inst.keyword.clone()))
     }
 
-    fn coordinates(&mut self, geo: &Geo<'_>, cid: u64) -> GResult<usize> {
+    /// The point count of coordinate list `cid` (the table itself is
+    /// parsed once per representation, in [`Geo::coordinates`]).
+    fn coordinates(&mut self, geo: &mut Geo<'_>, cid: u64) -> GResult<usize> {
         if let Some(c) = self.coords.get(&cid) {
             return Ok(c.len());
         }
-        let e = geo.entity(cid)?;
-        if !e.is_a("COORDINATES_LIST") {
-            return Err(GeometryError::BadCoordinates);
-        }
-        let rows = e
-            .list("position_coords")
-            .ok_or(GeometryError::BadCoordinates)?;
-        let mut pts = Vec::with_capacity(rows.len());
-        for r in rows {
-            pts.push(coords3(r.as_list().ok_or(GeometryError::BadCoordinate)?)?);
-        }
+        let pts = geo.coordinates(cid)?;
         let n = pts.len();
         self.coords.insert(cid, pts);
         Ok(n)

@@ -533,6 +533,7 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Curve
                 Ok(c) => return Ok((*c).clone()),
                 Err(err) => {
                     if let Some(assoc) = e.list("associated_geometry") {
+                        geo.charge(assoc.len())?;
                         for a in assoc {
                             if let Some(aid) = a.as_reference()
                                 && let Ok(c) = resolve(geo, aid, depth + 1)
@@ -556,9 +557,11 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Curve
             e.reference("reference_to_curve")
                 .ok_or(GeometryError::BadCoordinates)?,
         )?;
-        let item = rep
-            .list("items")
-            .and_then(|l| l.iter().find_map(Value::as_reference))
+        let items = rep.list("items").ok_or(GeometryError::BadCoordinates)?;
+        geo.charge(items.len())?;
+        let item = items
+            .iter()
+            .find_map(Value::as_reference)
             .ok_or(GeometryError::BadCoordinates)?;
         let uv = resolve(geo, item, depth + 1)?;
         return Ok(Curve::OnSurface {
@@ -568,17 +571,14 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Curve
     }
     if e.is_a("TRIMMED_CURVE") {
         let (basis, t0, t1) = trimmed(geo, e, depth)?;
-        return Ok(Curve::Polyline(basis.sample_points(
-            t0,
-            t1,
-            geo.tol,
-            geo.max_angle,
-            geo.limits.max_curve_samples,
-        )));
+        let pts = basis.sample_points(t0, t1, geo.tol, geo.max_angle, geo.limits.max_curve_samples);
+        geo.charge(pts.len())?;
+        return Ok(Curve::Polyline(pts));
     }
     if e.is_a("COMPOSITE_CURVE") {
         let segs = e.list("segments").ok_or(GeometryError::BadCoordinates)?;
         let mut pts: Vec<[f64; 3]> = Vec::new();
+        geo.charge(segs.len())?;
         for s in segs {
             let se = geo.entity(s.as_reference().ok_or(GeometryError::BadCoordinates)?)?;
             let same = se.logical("same_sense").unwrap_or(true);
@@ -589,6 +589,7 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Curve
             let (a, b) = bounded_range(&pc, pid)?;
             let mut run =
                 pc.sample_points(a, b, geo.tol, geo.max_angle, geo.limits.max_curve_samples);
+            geo.charge(run.len())?;
             if !same {
                 run.reverse();
             }
@@ -624,6 +625,7 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Curve
             .ok_or(GeometryError::BadCoordinates)?;
         let (a, b) = bounded_range(&basis, bid)?;
         let ts = basis.sample(a, b, geo.tol, geo.max_angle, geo.limits.max_curve_samples);
+        geo.charge(ts.len())?;
         let mut pts = Vec::with_capacity(ts.len());
         for &t in &ts {
             let h = 1e-6 * (1.0 + t.abs());
@@ -684,6 +686,7 @@ pub fn trimmed(
 
 fn trim_param(geo: &mut Geo<'_>, basis: &Curve, sel: Option<&[Value]>) -> GResult<f64> {
     let sel = sel.ok_or(GeometryError::BadCoordinates)?;
+    geo.charge(sel.len())?;
     let mut point: Option<[f64; 3]> = None;
     for v in sel {
         match v {
@@ -728,6 +731,7 @@ fn bspline(geo: &Geo<'_>, e: crate::schema::Entity<'_>) -> GResult<Curve> {
     }
     let weights: Option<Vec<f64>> = if e.is_a("RATIONAL_B_SPLINE_CURVE") {
         let w = e.list("weights_data").ok_or(GeometryError::BadProfile)?;
+        geo.charge(w.len())?;
         Some(
             w.iter()
                 .map(|v| number(v).ok_or(GeometryError::BadProfile))
