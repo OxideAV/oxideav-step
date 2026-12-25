@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/OxideAV/oxideav-step/compare/v0.0.2...v0.0.3) - 2026-12-25
+
+### Other
+
+- Scene mapping: linear colour split, indexed and capped overrides, node limit
+- Meter geometry work so hostile files cannot stall or bloat a read
+
 ### Fixed
 
 - Fuzz harness: `StepLimits` is built with `Default` + `with_*` (the record is `#[non_exhaustive]` since `oxideav-ifc` 0.0.5), so the scheduled fuzz job builds again.
