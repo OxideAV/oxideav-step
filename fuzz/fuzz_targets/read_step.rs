@@ -10,12 +10,13 @@ use oxideav_step::{GeometryLimits, ReadOptions, StepLimits, Tolerance, read_step
 
 fuzz_target!(|data: &[u8]| {
     let opts = ReadOptions::default()
-        .with_parse_limits(StepLimits {
-            max_input_len: 64 * 1024,
-            max_instances: 4096,
-            max_depth: 16,
-            max_string_len: 1024,
-        })
+        .with_parse_limits(
+            StepLimits::default()
+                .with_max_input_len(64 * 1024)
+                .with_max_instances(4096)
+                .with_max_depth(16)
+                .with_max_string_len(1024),
+        )
         .with_geometry_limits(
             GeometryLimits::default()
                 .with_max_triangles(200_000)
