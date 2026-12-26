@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/OxideAV/oxideav-step/compare/v0.0.3...v0.0.4) - 2026-12-26
+
+### Other
+
+- Meter face triangulation by its measured cost on oxideav-ifc 0.0.6
+
 ### Fixed
 
 - Faces bounded by very large loops are no longer skipped. The triangulation of a face is metered by its boundary point count (64 work units per point) instead of the square of it, following the measured cost of the `oxideav-ifc` 0.0.6 triangulator (0.9–1.3 µs per point up to 400 000 points; 0.0.5 took 3.7 s for a 50 000-point comb). A plane face with a 60 000-point loop, or with 100 000 points on its outer loop and as many on a hole, is now meshed; before, the "boundary loop too large to triangulate within the work budget" warning dropped it.
