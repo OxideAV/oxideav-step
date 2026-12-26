@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Hostile input: the refinement of curved faces is charged to the work allowance. It costs time by the triangle (0.2–0.9 µs), and a file pays nothing for another use of a face: 13 kB listing one sphere patch 2 000 times made 28 million triangles in 24 s, bounded only by `GeometryLimits::max_triangles`. Each curved face is now charged 4 work units per triangle it produced, and may produce no more than the remaining allowance pays for (a per-face triangle limit set before it is meshed). A file using one sphere face 20 to 2 000 times — as a face of one shell, through that many shells or representation items, or as faces of their own on one loop — ends with `Error::LimitExceeded` in 0.06–0.11 s (0.2 s for a torus patch).
+
+### Changed
+
+- Requires `oxideav-ifc` 0.0.8 (per-face triangle limits and reports; refinement 3–4.5 times faster per triangle; toothed loops swept; holes crossing the outer loop of a curved face refused; half the tolerance-derived step on spheres, tori and B-spline patches, so those faces come out with more triangles: `sphere_seam` 52 904, `spindle_torus` 72 404).
+- Ordinary models stay well inside the allowance at the default tolerance: of the bundled fixtures and the seven NIST models, the largest shares are 30.5 % (`spindle_torus`, 2 kB), 22.6 % (`sphere_seam`), 15.3 % (NIST FTC-11) and 13.2 % (NIST CTC-01). A tiny file has about 250 000 triangles of curved-face refinement.
+- A mesh finer than the default asked for through `ReadOptions::tolerance` is charged proportionally less per triangle (down to a sixteenth), so a caller's density does not turn an ordinary file into a refused one.
+- A curved face whose refinement was stopped by a triangle limit that was paid for (the kernel's 200 000 per face, or the room left under `max_triangles`) is kept and reported with a "coarser than the tolerance" warning: it is closed along its boundary, so the shell stays watertight. A face the allowance cannot pay for is dropped and the read ends with the limit error.
+
+### Added
+
+- `geom::WorkBudget::remaining` and `geom::Geo::remaining`: the work units left.
+- Tests (`tests/hostile.rs`, five, generated in the test): a sphere read once and its share of the allowance; the sphere face used 20 and 2 000 times four ways; a face the remaining budget cannot pay for; a face cut short by the triangle limit; a finer tolerance on the same file.
+
 ## [0.0.5](https://github.com/OxideAV/oxideav-step/compare/v0.0.4...v0.0.5) - 2026-12-26
 
 ### Other

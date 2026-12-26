@@ -63,7 +63,11 @@ nesting, string length) and `ReadOptions::geometry_limits`
 top of these the reader meters its own work against an allowance
 proportional to the file size, so a small file that references the same
 instances over and over is refused with `Error::LimitExceeded` instead
-of being expanded.
+of being expanded. Curved faces are charged by the triangles they are
+refined into (about 250 000 for the smallest file at the default
+tolerance, more for a larger file or a finer tolerance asked for); a
+face stopped by a triangle limit instead is kept, coarser, with a
+warning.
 
 Build with `default-features = false` for the std-only reader
 (`read_step` / `StepModel`, no `oxideav-core` / `oxideav-mesh3d`).

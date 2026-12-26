@@ -232,6 +232,12 @@ impl WorkBudget {
     pub fn exhausted(&self) -> bool {
         self.spent.get()
     }
+
+    /// Units left to spend (`u64::MAX` for an unlimited budget, 0 once
+    /// exhausted).
+    pub fn remaining(&self) -> u64 {
+        if self.spent.get() { 0 } else { self.left.get() }
+    }
 }
 
 /// The error a failed [`WorkBudget`] charge maps to.
@@ -333,6 +339,11 @@ impl<'a> Geo<'a> {
     /// [`WorkBudget::covers`]).
     pub fn covers(&self, units: usize) -> bool {
         self.work.covers(units)
+    }
+
+    /// Units of work left (see [`WorkBudget::remaining`]).
+    pub fn remaining(&self) -> u64 {
+        self.work.remaining()
     }
 
     /// The entity view of `id` (one unit of work, plus one per partial

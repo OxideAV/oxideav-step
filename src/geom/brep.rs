@@ -22,11 +22,12 @@
 //!   voids inward.
 //!
 //! A face that cannot be meshed is skipped with a warning; the rest of
-//! the shell is kept.
+//! the shell is kept. A curved face whose refinement was stopped by a
+//! triangle limit is kept, coarser than the tolerance, with a warning.
 
 use std::collections::HashMap;
 
-use oxideav_ifc::kernel::FaceMesher;
+use oxideav_ifc::kernel::{FaceLimits, FaceMesher};
 use oxideav_ifc::{GeometryError, TriMesh};
 
 use super::curve::{Curve, trimmed};
@@ -35,39 +36,74 @@ use super::{GResult, Geo, cross, dist, dot, sub, surface};
 /// Nesting bound for oriented-edge / subedge / oriented-face chains.
 const MAX_TOPO_DEPTH: usize = 16;
 
-// Metering of face triangulation. All figures were measured on the
-// kernel of `oxideav-ifc` 0.0.7 (release build, one core); one unit of
-// work is 17–32 ns in the metered paths that surround it (a shell that
-// lists one face two million times). `n` is the number of boundary
-// points of a face, holes included; every figure was taken at 3 000,
-// 20 000, 100 000 and 400 000 points and none grows faster than `n`.
+// Metering of face triangulation. The boundary figures were measured on
+// the kernel of `oxideav-ifc` 0.0.7, the refinement figures on 0.0.8
+// (release build, one core); one unit of work is 17–32 ns in the metered
+// paths that surround it (a shell that lists one face two million
+// times). `n` is the number of boundary points of a face, holes
+// included; every boundary figure was taken at 3 000, 20 000, 100 000
+// and 400 000 points and none grows faster than `n`.
 //
 // * Plane faces: 0.5–1.3 µs per point when they mesh (comb, star,
 //   spiral, a star hole in a circle, a grid of 100 000 holes; a convex
 //   ring 0.02 µs), 0.4–1.3 µs when the kernel refuses them (random
 //   points, a duplicated ring, a hole repeating, crossing or outside
-//   the outer loop). Faces of at most 1 024 points with such a hole are
-//   refused at the same rate (0.3–0.55 µs per point; 0.11 s a face with
-//   `oxideav-ifc` 0.0.6, cubic).
+//   the outer loop).
 // * Curved faces (cylinder, sphere, torus) whose loops are refused:
 //   0.05–3.0 µs per point (random points: 1.2–2.1 µs on a cylinder,
-//   2.4–3.0 µs on a torus; 0.86 s and 1.2 s at 400 000 points, where
-//   0.0.6 took 20 s, quadratic).
+//   2.4–3.0 µs on a torus).
 // * Curved faces that mesh: the boundary alone costs 0.2–0.4 µs per
-//   point (a circle or a comb of 400 000 points on a cylinder: 0.14 s
-//   and 0.10 s). Past that the time follows the triangles the surface
-//   refinement produces, not the boundary: 0.2–0.9 µs a triangle in
-//   bulk, 1.5–8 µs (26 µs at the worst) for star- and comb-shaped
-//   loops whose narrow teeth are refined heavily — a 1 000-point comb
-//   on a torus gives 130 000 triangles in 0.55 s.
+//   point. Past that the time follows the triangles the surface
+//   refinement produces, not the boundary: 0.2–0.9 µs a triangle (the
+//   kernel's figure for circles, stars and combs of 1 000 to 100 000
+//   points; whole reads here, T-junction repair included: 0.29 µs on a
+//   spindle torus, 0.33 µs on a sphere, 0.82 µs on a torus patch).
 //
-// The refinement of a curved face is NOT metered here. A triangle
-// count has no relation to the size of the file (one spindle torus
-// written in 2 kB legitimately meshes to 58 000 triangles), so any
-// charge near the measured cost would refuse ordinary models; that
-// time is bounded by `GeometryLimits::max_triangles` alone (measured:
-// a 13 kB file listing one sphere patch 2 000 times produced 28 million
-// triangles in 24 s under the default limit of 40 million).
+// Both parts are charged. The boundary is charged up front, per point;
+// a face the remaining budget cannot cover is skipped with a warning.
+// The refinement of a curved face is charged afterwards, by the
+// triangles `FaceMesher::last_face` reports, and bounded beforehand:
+// the face's triangle limit (`FaceLimits`) is the smallest of the
+// kernel's own 200 000, the room left under
+// `GeometryLimits::max_triangles`, and the triangles the remaining
+// budget pays for. A face cut short by the last of these has, as a
+// rule, made more triangles than were paid for (the kernel finishes the
+// round of subdivision it began: under eight times the larger of the
+// limit and the boundary point count), so its charge fails, the face is
+// dropped and the read ends with the work-budget error. One face can
+// thus overspend what was left by that factor at most, once a read.
+//
+// A triangle count has no relation to the size of the file — one
+// spindle torus written in 2 kB legitimately meshes to 72 000 triangles
+// — and the allowance of the smallest file is a million units. The
+// charge is therefore set below the measured cost: 4 units a triangle
+// (0.07–0.13 µs at the cost of a unit, against 0.2–0.9 µs measured),
+// which leaves a small file 250 000 triangles of refinement. Shares of
+// the default allowance used by whole reads: spindle torus 30.5 %,
+// sphere bounded by a seam 22.6 %, NIST FTC-11 (7.6 kB, 23 000
+// triangles) 15.3 %, the other NIST models 0.1–13.2 %. A file that uses
+// one sphere face 2 000 times (as a face of one shell, through 2 000
+// shells or items, or as faces of their own on one loop) is refused in
+// 0.06–0.11 s; before, 2 000 uses made 28 million triangles in 24 s.
+//
+// The count also follows the density the caller asked for, which is no
+// doing of the file: a mesh finer than the default tolerance is charged
+// proportionally less a triangle (down to a sixteenth), see
+// `BrepMesher::new`.
+//
+// A face cut short by one of the other two limits (`within_steps()`
+// false with its triangles paid for) is KEPT, with a warning: the mesh
+// covers the face and is closed along its boundary, so the shell stays
+// watertight, where dropping the face would open it; only its distance
+// from the surface is not within the tolerance. No fixture meets this
+// (the kernel's steps bottom out below 200 000 triangles for a face at
+// any tolerance tried: a sphere at a relative tolerance of 1e-5 gives
+// 129 000).
+//
+// Uses of one face are not meshed once and copied: a face listed twice
+// in a shell is not a model anybody writes, each representation item
+// has a vertex pool of its own, and the copies would still have to be
+// charged as output.
 
 /// Work charged per boundary point of a plane face that is triangulated
 /// (1.1–2.0 µs at the measured cost of a unit).
@@ -77,6 +113,16 @@ const PLANE_UNITS_PER_POINT: usize = 64;
 /// (2.2–4.1 µs at the measured cost of a unit; refusing a loop costs up
 /// to 3.0 µs per point).
 const CURVED_UNITS_PER_POINT: usize = 128;
+
+/// Work charged per triangle a curved face is refined into, at the
+/// default tessellation density (0.07–0.13 µs at the measured cost of
+/// a unit against 0.2–0.9 µs measured a triangle; see above for why it
+/// is not more).
+const CURVED_UNITS_PER_TRIANGLE: f64 = 4.0;
+
+/// Smallest share of [`CURVED_UNITS_PER_TRIANGLE`] a caller asking for
+/// a finer mesh than the default is charged.
+const MIN_DENSITY_SHARE: f64 = 1.0 / 16.0;
 
 /// Vertices a mesher may hold beyond three per budgeted triangle.
 const MAX_SPARE_VERTICES: usize = 4096;
@@ -111,6 +157,8 @@ pub struct BrepMesher<'g, 'a> {
     point: HashMap<u64, u32>,
     runs: HashMap<u64, Vec<u32>>,
     faces: Vec<u64>,
+    /// Work charged per 1 024 triangles of curved-face refinement.
+    units_per_1024_triangles: u64,
     /// Non-fatal problems (skipped faces / loops).
     pub warnings: Vec<String>,
 }
@@ -118,7 +166,27 @@ pub struct BrepMesher<'g, 'a> {
 impl<'g, 'a> BrepMesher<'g, 'a> {
     /// A mesher over `geo`.
     pub fn new(geo: &'g mut Geo<'a>) -> Self {
+        // The triangle count of a curved face follows the density the
+        // caller asked for (inversely the chordal tolerance, inversely
+        // the square of the turning angle), which is no doing of the
+        // file: a mesh finer than the default is charged less a
+        // triangle, in that proportion.
+        let defaults = super::Tolerance::default();
+        let by_tolerance = if geo.size > 0.0 {
+            geo.tol / (geo.size * defaults.relative)
+        } else {
+            1.0
+        };
+        let by_angle = (geo.max_angle / defaults.max_angle).powi(2);
+        let share = by_tolerance.min(by_angle);
+        let share = if share.is_finite() {
+            share.clamp(MIN_DENSITY_SHARE, 1.0)
+        } else {
+            1.0
+        };
+        let units_per_1024_triangles = (CURVED_UNITS_PER_TRIANGLE * 1024.0 * share).ceil() as u64;
         Self {
+            units_per_1024_triangles,
             geo,
             m: FaceMesher::new(),
             vertex: HashMap::new(),
@@ -366,6 +434,18 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         self.faces.push(id);
         self.m.set_tag(tag);
         let start = self.m.triangle_count();
+        // Refinement of a curved face is paid for after the fact, by the
+        // triangles it made; until then it may make no more than what is
+        // left of the work budget and of the triangle limit.
+        let room = self.geo.limits.max_triangles.saturating_sub(start);
+        let affordable = self.geo.remaining().saturating_mul(1024) / self.units_per_1024_triangles;
+        let face_limit = FaceLimits::new()
+            .max_triangles()
+            .min(room)
+            .min(usize::try_from(affordable).unwrap_or(usize::MAX))
+            .max(1);
+        self.m
+            .set_face_limits(FaceLimits::new().with_max_triangles(face_limit));
         let result = if planar {
             self.m.add_planar_face(&outer, &holes).map(|()| {
                 // Orient against the plane normal (× same_sense); a
@@ -396,7 +476,32 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
                     let mut all = Vec::with_capacity(holes.len() + 1);
                     all.push(outer);
                     all.extend(holes);
-                    self.m.add_surface_face(&s, sid, &all, same_sense)
+                    let r = self.m.add_surface_face(&s, sid, &all, same_sense);
+                    let report = self.m.last_face();
+                    let made = report.triangles() as u64;
+                    let units = made
+                        .saturating_mul(self.units_per_1024_triangles)
+                        .div_ceil(1024);
+                    // A failed charge ends the read: the face took all
+                    // that was left of the budget and was cut short.
+                    let paid = self
+                        .geo
+                        .charge(usize::try_from(units).unwrap_or(usize::MAX));
+                    if paid.is_err() {
+                        paid
+                    } else if r.is_ok() && !report.within_steps() {
+                        // Kept: the mesh is closed along the face's
+                        // boundary, so the shell stays watertight.
+                        self.warn(|| {
+                            format!(
+                                "face #{id}: refinement stopped at {made} triangles, \
+                                 the face is coarser than the tolerance"
+                            )
+                        });
+                        r
+                    } else {
+                        r
+                    }
                 }
                 Err(err) => Err(err),
             }
