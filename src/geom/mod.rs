@@ -223,6 +223,11 @@ impl WorkBudget {
         }
     }
 
+    /// True when `units` more could be spent; nothing is spent.
+    pub fn covers(&self, units: usize) -> bool {
+        !self.spent.get() && self.left.get() >= units as u64
+    }
+
     /// True once a charge has failed.
     pub fn exhausted(&self) -> bool {
         self.spent.get()
@@ -322,6 +327,12 @@ impl<'a> Geo<'a> {
     /// [`WorkBudget::try_charge`]).
     pub fn afford(&self, units: usize) -> bool {
         self.work.try_charge(units)
+    }
+
+    /// True when the budget still holds `units`; nothing is spent (see
+    /// [`WorkBudget::covers`]).
+    pub fn covers(&self, units: usize) -> bool {
+        self.work.covers(units)
     }
 
     /// The entity view of `id` (one unit of work, plus one per partial

@@ -18,7 +18,7 @@ exclude = ["/tests", "/fuzz"]
 # The ISO 10303-21 physical-file parser (complex entity instances
 # included) and the neutral ISO 10303-42 geometry kernel come from
 # oxideav-ifc's framework-free core.
-oxideav-ifc = { version = "0.0", default-features = false }
+oxideav-ifc = { version = "0.0.6", default-features = false }
 # Framework deps sit behind the default-on `registry` feature so CAD
 # tooling can depend on `oxideav-step` with `default-features = false`
 # and get only the std-typed reader (`read_step` / `StepModel`).

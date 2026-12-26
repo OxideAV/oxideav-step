@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Faces bounded by very large loops are no longer skipped. The triangulation of a face is metered by its boundary point count (64 work units per point) instead of the square of it, following the measured cost of the `oxideav-ifc` 0.0.6 triangulator (0.9–1.3 µs per point up to 400 000 points; 0.0.5 took 3.7 s for a 50 000-point comb). A plane face with a 60 000-point loop, or with 100 000 points on its outer loop and as many on a hole, is now meshed; before, the "boundary loop too large to triangulate within the work budget" warning dropped it.
+- Hostile input: a plane face of at most 1 024 boundary points whose hole crosses or repeats the outer loop is rejected by the kernel in time cubic in the point count (up to 0.11 s a face). That cost is now charged when it happens; 2 000 such faces sharing one loop are refused in under 0.1 s (they kept the reader busy for 45 s).
+
+### Changed
+
+- Requires `oxideav-ifc` 0.0.6.
+- A curved face is attempted only when the work allowance would also cover a rejection of its loop, which is still quadratic in the point count (0.12–0.26 ns · n²: 2 s at 100 000 points, 20 s at 400 000). Loops of up to about 9 800 points always fit, about 43 000 when the points are written out in the file; a meshed face is charged the linear cost only.
+
 ## [0.0.3](https://github.com/OxideAV/oxideav-step/compare/v0.0.2...v0.0.3) - 2026-12-25
 
 ### Other

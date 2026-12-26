@@ -180,8 +180,8 @@ fn representations_sharing_one_large_shell_are_stopped() {
 
 #[test]
 fn a_loop_too_costly_to_triangulate_is_skipped_not_fatal() {
-    // Triangulating a loop is metered by the square of its vertex count;
-    // a face the budget cannot cover is skipped and the rest is kept.
+    // Triangulating a plane face is metered at 64 units per boundary
+    // point; a face the budget cannot cover is skipped, the rest is kept.
     let n = 2000u32;
     let mut body = String::new();
     let mut ids = Vec::new();
@@ -222,7 +222,7 @@ fn a_loop_too_costly_to_triangulate_is_skipped_not_fatal() {
         let warnings = std::mem::take(&mut m.warnings);
         (m.finish().mesh.triangles.len(), warnings, work.exhausted())
     };
-    // (n + 2)² / 128 ≈ 31 000 units for the big face alone.
+    // 64 (n + 2) ≈ 128 000 units for the big face alone.
     let (triangles, warnings, exhausted) = run(20_000);
     assert_eq!(triangles, 1, "only the small face fits the budget");
     assert_eq!(warnings.len(), 1);
