@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-step/compare/v0.0.5...v0.0.6) - 2026-12-26
+
+### Other
+
+- Charge curved-face refinement to the work budget on oxideav-ifc 0.0.8
+
 ### Fixed
 
 - Hostile input: the refinement of curved faces is charged to the work allowance. It costs time by the triangle (0.2–0.9 µs), and a file pays nothing for another use of a face: 13 kB listing one sphere patch 2 000 times made 28 million triangles in 24 s, bounded only by `GeometryLimits::max_triangles`. Each curved face is now charged 4 work units per triangle it produced, and may produce no more than the remaining allowance pays for (a per-face triangle limit set before it is meshed). A file using one sphere face 20 to 2 000 times — as a face of one shell, through that many shells or representation items, or as faces of their own on one loop — ends with `Error::LimitExceeded` in 0.06–0.11 s (0.2 s for a torus patch).
