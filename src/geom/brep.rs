@@ -36,43 +36,47 @@ use super::{GResult, Geo, cross, dist, dot, sub, surface};
 const MAX_TOPO_DEPTH: usize = 16;
 
 // Metering of face triangulation. All figures were measured on the
-// kernel of `oxideav-ifc` 0.0.6 (release build, one core); one unit of
-// work is 17–26 ns in the metered paths that surround it (a shell that
+// kernel of `oxideav-ifc` 0.0.7 (release build, one core); one unit of
+// work is 17–32 ns in the metered paths that surround it (a shell that
 // lists one face two million times). `n` is the number of boundary
-// points of a face, holes included.
+// points of a face, holes included; every figure was taken at 3 000,
+// 20 000, 100 000 and 400 000 points and none grows faster than `n`.
 //
-// * Plane faces: linear in `n`. 0.9–1.3 µs per point from 3 000 to
-//   400 000 points (comb, star, spiral, a star hole in a circle, a grid
-//   of 100 000 holes), 1.0–1.7 µs for loops the kernel rejects (random
-//   points, crossing or duplicated rings). The same loops took 0.6 s at
-//   20 000 points and 3.7 s at 50 000 (comb) with `oxideav-ifc` 0.0.5.
-// * Curved faces that mesh: the boundary costs the same; the time is
-//   dominated by the surface refinement and follows the triangles
-//   produced (2–7 µs each), which the triangle budget bounds, not this
-//   meter.
-// * Curved faces whose loop is rejected: quadratic, 0.12–0.26 ns · n²
-//   (random points on a cylinder, sphere or torus: 0.08–0.10 s at
-//   20 000 points, 1.6–2.1 s at 100 000, 19–21 s at 400 000).
-// * Plane faces of at most 1 024 points with holes that are rejected:
-//   cubic, up to 0.105 ns · n³ (a hole crossing or repeating the outer
-//   loop: 23 ms at 600 points, 113 ms at 1 024, back to 0.4 ms at
-//   1 028). Curved faces of that size are rejected in linear time.
+// * Plane faces: 0.5–1.3 µs per point when they mesh (comb, star,
+//   spiral, a star hole in a circle, a grid of 100 000 holes; a convex
+//   ring 0.02 µs), 0.4–1.3 µs when the kernel refuses them (random
+//   points, a duplicated ring, a hole repeating, crossing or outside
+//   the outer loop). Faces of at most 1 024 points with such a hole are
+//   refused at the same rate (0.3–0.55 µs per point; 0.11 s a face with
+//   `oxideav-ifc` 0.0.6, cubic).
+// * Curved faces (cylinder, sphere, torus) whose loops are refused:
+//   0.05–3.0 µs per point (random points: 1.2–2.1 µs on a cylinder,
+//   2.4–3.0 µs on a torus; 0.86 s and 1.2 s at 400 000 points, where
+//   0.0.6 took 20 s, quadratic).
+// * Curved faces that mesh: the boundary alone costs 0.2–0.4 µs per
+//   point (a circle or a comb of 400 000 points on a cylinder: 0.14 s
+//   and 0.10 s). Past that the time follows the triangles the surface
+//   refinement produces, not the boundary: 0.2–0.9 µs a triangle in
+//   bulk, 1.5–8 µs (26 µs at the worst) for star- and comb-shaped
+//   loops whose narrow teeth are refined heavily — a 1 000-point comb
+//   on a torus gives 130 000 triangles in 0.55 s.
+//
+// The refinement of a curved face is NOT metered here. A triangle
+// count has no relation to the size of the file (one spindle torus
+// written in 2 kB legitimately meshes to 58 000 triangles), so any
+// charge near the measured cost would refuse ordinary models; that
+// time is bounded by `GeometryLimits::max_triangles` alone (measured:
+// a 13 kB file listing one sphere patch 2 000 times produced 28 million
+// triangles in 24 s under the default limit of 40 million).
 
-/// Work charged per boundary point of a face that is triangulated
-/// (1.1–1.7 µs at the measured cost of a unit).
-const TRIANGULATION_UNITS_PER_POINT: usize = 64;
+/// Work charged per boundary point of a plane face that is triangulated
+/// (1.1–2.0 µs at the measured cost of a unit).
+const PLANE_UNITS_PER_POINT: usize = 64;
 
-/// Boundary points squared per unit of work a rejected curved face can
-/// cost (0.18–0.27 ns · n² at the measured cost of a unit).
-const CURVED_REJECTION_DIVISOR: usize = 96;
-
-/// Plane faces of at most this many boundary points take the kernel's
-/// small-face path, whose rejection of a face with holes is cubic.
-const SMALL_FACE_POINTS: usize = 1024;
-
-/// Boundary points cubed per unit of work a rejected small plane face
-/// with holes can cost (0.09–0.14 ns · n³ at the measured cost of a unit).
-const SMALL_REJECTION_DIVISOR: usize = 192;
+/// Work charged per boundary point of a curved face that is triangulated
+/// (2.2–4.1 µs at the measured cost of a unit; refusing a loop costs up
+/// to 3.0 µs per point).
+const CURVED_UNITS_PER_POINT: usize = 128;
 
 /// Vertices a mesher may hold beyond three per budgeted triangle.
 const MAX_SPARE_VERTICES: usize = 4096;
@@ -339,34 +343,23 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
         };
         let outer = loops.remove(outer_idx).0;
         let holes: Vec<Vec<u32>> = loops.into_iter().map(|(l, _)| l).collect();
-        // Meter the triangulation (figures at the top of this file).
-        // A face that meshes costs time linear in its boundary points,
-        // and that is what is charged up front. A curved face the
-        // kernel rejects can cost the square: it is only attempted when
-        // the budget could also pay for that, so no single face runs
-        // longer than the whole read is allowed to. A face the remaining
-        // budget cannot cover is skipped (the caller reports it) instead
-        // of stalling the read.
+        // Meter the triangulation (figures at the top of this file):
+        // meshing or refusing a face costs time linear in its boundary
+        // points, charged up front. A face the remaining budget cannot
+        // cover is skipped (the caller reports it) instead of stalling
+        // the read; the rest of the shell is still meshed.
         let points = holes
             .iter()
             .fold(outer.len(), |n, h| n.saturating_add(h.len()));
-        let cost = points.saturating_mul(TRIANGULATION_UNITS_PER_POINT);
-        let mut rejection_cost = if planar {
-            cost
+        let per_point = if planar {
+            PLANE_UNITS_PER_POINT
         } else {
-            cost.max(points.saturating_mul(points) / CURVED_REJECTION_DIVISOR)
+            CURVED_UNITS_PER_POINT
         };
-        if !self.geo.covers(rejection_cost) || !self.geo.afford(cost) {
+        if !self.geo.afford(points.saturating_mul(per_point)) {
             return Err(GeometryError::Unsupported(
                 "boundary loop too large to triangulate within the work budget".into(),
             ));
-        }
-        // The small-face rejection is bounded (0.11 s at the measured
-        // worst), so it is not reserved up front — that would drop
-        // legitimate perforated faces of small files — but charged once
-        // it has happened.
-        if planar && !holes.is_empty() && points <= SMALL_FACE_POINTS {
-            rejection_cost = rejection_cost.max(points.pow(3) / SMALL_REJECTION_DIVISOR);
         }
 
         let tag = self.faces.len() as u32;
@@ -417,9 +410,6 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
             }
             Err(err) => {
                 self.m.truncate(start);
-                // The rejection may have cost more than the linear
-                // charge; past the budget this ends the item.
-                self.geo.charge(rejection_cost - cost)?;
                 Err(err)
             }
         }
@@ -464,8 +454,9 @@ impl<'g, 'a> BrepMesher<'g, 'a> {
                 let skip = usize::from(out.last().is_some() && run.first() == out.last());
                 out.extend(run.into_iter().skip(skip));
                 // Memory bound on one loop, not a triangulation bound:
-                // at the default 400 000 points a plane or curved face
-                // was measured to triangulate in 0.3–0.55 s.
+                // at the default 400 000 points the boundary of a plane
+                // or curved face was measured to triangulate, or to be
+                // refused, in 0.1–1.2 s.
                 if out.len() > self.geo.limits.max_curve_samples.saturating_mul(4) {
                     return Err(GeometryError::BadProfile);
                 }

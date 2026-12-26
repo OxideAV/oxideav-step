@@ -179,27 +179,50 @@ fn a_plane_face_with_a_large_hole_is_meshed() {
     assert!((area - want).abs() <= 1e-9 * want, "{area} vs {want}");
 }
 
-#[test]
-fn a_cylinder_face_with_a_30_000_point_loop_is_meshed() {
-    // A circle of radius 40 drawn on the unrolled cylinder (it spans
-    // 0.8 rad), counter-clockwise seen from outside.
-    let n = 30_000;
-    let ring: Vec<[f64; 2]> = (0..n)
+/// A circle of radius 40 drawn on the unrolled cylinder (it spans
+/// 0.8 rad), counter-clockwise seen from outside.
+fn circle_on_cylinder(n: usize) -> Vec<[f64; 2]> {
+    (0..n)
         .map(|i| {
             let a = core::f64::consts::TAU * i as f64 / n as f64;
             [120.0 + 40.0 * a.cos(), 40.0 * a.sin()]
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_cylinder_face_with_a_50_000_point_loop_is_meshed() {
+    let n = 50_000;
+    let ring = circle_on_cylinder(n);
     let (mut body, mut next) = (String::new(), 1000);
     let l = poly_loop(&mut body, &mut next, &on_cylinder(&ring));
     let model = read_step(&shell_file(body, next, &[(CYLINDER, vec![l])])).unwrap();
     assert!(model.warnings.is_empty(), "{:?}", model.warnings);
     let (count, area) = mesh_area(&model);
     assert!(count >= n - 2, "{count}");
-    // The surface is meshed to a tolerance, not exactly (measured:
-    // 0.9 % over).
     let want = ring_area(&ring) + TRIANGLE_AREA;
-    assert!((area - want).abs() <= 0.02 * want, "{area} vs {want}");
+    // Every boundary point lies on the surface and the triangles follow
+    // the cylinder's rulings (measured: 8e-11 under).
+    assert!((area - want).abs() <= 1e-9 * want, "{area} vs {want}");
+}
+
+#[test]
+fn a_cylinder_face_with_a_hole_is_meshed() {
+    // 20 000 points on the outer circle, 20 000 on a star-shaped hole.
+    let n = 20_000;
+    let outer = circle_on_cylinder(n);
+    let mut hole: Vec<[f64; 2]> = star(n, 15.0).iter().map(|p| [p[0] + 120.0, p[1]]).collect();
+    hole.reverse();
+    let (mut body, mut next) = (String::new(), 1000);
+    let lo = poly_loop(&mut body, &mut next, &on_cylinder(&outer));
+    let lh = poly_loop(&mut body, &mut next, &on_cylinder(&hole));
+    let model = read_step(&shell_file(body, next, &[(CYLINDER, vec![lo, lh])])).unwrap();
+    assert!(model.warnings.is_empty(), "{:?}", model.warnings);
+    let (count, area) = mesh_area(&model);
+    assert!(count >= 2 * n, "{count}");
+    let want = ring_area(&outer) - ring_area(&hole) + TRIANGLE_AREA;
+    // Measured: 1.1e-5 under.
+    assert!((area - want).abs() <= 1e-4 * want, "{area} vs {want}");
 }
 
 /// Uniform values in `[0, 1)` (a fixed linear congruential sequence).
@@ -211,11 +234,10 @@ fn noise(state: &mut u64) -> f64 {
 }
 
 #[test]
-fn a_curved_face_too_costly_to_reject_is_skipped() {
+fn a_large_self_crossing_cylinder_loop_is_rejected_and_the_rest_kept() {
     // 60 000 random points on the cylinder: the loop crosses itself
-    // everywhere, and rejecting it costs the square of its size (0.6 s
-    // measured, against 0.03 s to parse the file). It is not attempted;
-    // the rest of the shell is kept.
+    // everywhere. Refusing it is linear in its size (25 ms measured), so
+    // it is attempted, and the rest of the shell is kept.
     let mut state = 99;
     let ring: Vec<[f64; 2]> = (0..60_000)
         .map(|_| [noise(&mut state) * 600.0, noise(&mut state) * 30.0])
@@ -226,7 +248,7 @@ fn a_curved_face_too_costly_to_reject_is_skipped() {
     assert_eq!(model.triangle_count(), 1);
     assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
     assert!(
-        model.warnings[0].contains("too large to triangulate"),
+        !model.warnings[0].contains("too large to triangulate"),
         "{:?}",
         model.warnings
     );
@@ -247,16 +269,48 @@ fn a_large_self_crossing_plane_loop_is_rejected_and_the_rest_kept() {
 }
 
 #[test]
-fn small_faces_with_a_hole_repeating_the_outer_loop_are_stopped() {
-    // 2 000 faces over one 512-point comb used as outer bound and as
-    // hole: each rejection costs the cube of the point count (70 ms
-    // measured), far more than the 60 bytes a face adds to the file.
-    let ring = comb(512, 512.0);
+fn a_plane_face_with_a_hole_outside_its_outer_loop_is_rejected_and_the_rest_kept() {
+    let (outer, mut hole) = (star(64, 100.0), star(64, 10.0));
+    for p in &mut hole {
+        p[0] += 500.0;
+    }
+    hole.reverse();
     let (mut body, mut next) = (String::new(), 1000);
-    let l = poly_loop(&mut body, &mut next, &on_plane(&ring));
-    let faces = vec![(PLANE, vec![l, l]); 2000];
-    match read_step(&shell_file(body, next, &faces)) {
+    let lo = poly_loop(&mut body, &mut next, &on_plane(&outer));
+    let lh = poly_loop(&mut body, &mut next, &on_plane(&hole));
+    let model = read_step(&shell_file(body, next, &[(PLANE, vec![lo, lh])])).unwrap();
+    assert_eq!(model.triangle_count(), 1);
+    assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
+}
+
+/// The read of `faces` over one shared loop must hit the work budget.
+fn assert_stopped(body: String, next: u32, faces: &[(u32, Vec<u32>)]) {
+    match read_step(&shell_file(body, next, faces)) {
         Err(Error::LimitExceeded(m)) => assert!(m.contains("work budget"), "{m}"),
         other => panic!("expected the work budget to stop the read, got {other:?}"),
     }
+}
+
+#[test]
+fn faces_with_a_hole_repeating_the_outer_loop_are_stopped() {
+    // 2 000 faces over one 512-point comb used as outer bound and as
+    // hole: each refusal costs 0.3 ms, far more than the 60 bytes a face
+    // adds to the file, and the boundary points charged add up.
+    let ring = comb(512, 512.0);
+    let (mut body, mut next) = (String::new(), 1000);
+    let l = poly_loop(&mut body, &mut next, &on_plane(&ring));
+    assert_stopped(body, next, &vec![(PLANE, vec![l, l]); 2000]);
+}
+
+#[test]
+fn curved_faces_sharing_a_self_crossing_loop_are_stopped() {
+    // 2 000 cylinder faces over one loop of 1 024 random points (0.3 ms
+    // a refusal).
+    let mut state = 5;
+    let ring: Vec<[f64; 2]> = (0..1024)
+        .map(|_| [noise(&mut state) * 600.0, noise(&mut state) * 30.0])
+        .collect();
+    let (mut body, mut next) = (String::new(), 1000);
+    let l = poly_loop(&mut body, &mut next, &on_cylinder(&ring));
+    assert_stopped(body, next, &vec![(CYLINDER, vec![l]); 2000]);
 }

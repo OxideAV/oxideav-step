@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Curved faces bounded by very large loops are no longer skipped: a 50 000-point loop on a cylinder is meshed (0.05 s for the read; a 400 000-point one in 0.45 s). The reader used to attempt a curved face only when the work allowance also covered a quadratic refusal of its loop, which dropped loops of more than about 43 000 written-out points with a "boundary loop too large to triangulate within the work budget" warning.
+
+### Changed
+
+- Requires `oxideav-ifc` 0.0.7, whose face triangulator meshes or refuses a loop in time linear in its boundary points on every path (re-measured at 3 000 to 400 000 points: plane faces 0.4–1.3 µs per point; refused loops on a cylinder, sphere or torus 0.05–3.0 µs per point — 400 000 random points on a cylinder are refused in 0.86 s, 20 s with 0.0.6; small plane faces whose hole repeats or crosses the outer loop 0.3–0.55 µs per point, 0.11 s a face with 0.0.6).
+- Face triangulation is metered by boundary points only: 64 work units per point of a plane face, 128 per point of a curved face. The quadratic pre-check for curved faces and the cubic charge for refused small plane faces with holes are gone. The per-file work allowance and the memory bounds are unchanged; many faces sharing one large loop still end the read with `Error::LimitExceeded`.
+- With the stricter kernel a plane face whose ring crosses itself or whose hole lies outside its outer loop is skipped with a warning (the rest of the shell is kept).
+
 ## [0.0.4](https://github.com/OxideAV/oxideav-step/compare/v0.0.3...v0.0.4) - 2026-12-26
 
 ### Other
