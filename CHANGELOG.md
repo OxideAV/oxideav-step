@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/OxideAV/oxideav-step/compare/v0.0.4...v0.0.5) - 2026-12-26
+
+### Other
+
+- Meter face triangulation by boundary points alone on oxideav-ifc 0.0.7
+
 ### Fixed
 
 - Curved faces bounded by very large loops are no longer skipped: a 50 000-point loop on a cylinder is meshed (0.05 s for the read; a 400 000-point one in 0.45 s). The reader used to attempt a curved face only when the work allowance also covered a quadratic refusal of its loop, which dropped loops of more than about 43 000 written-out points with a "boundary loop too large to triangulate within the work budget" warning.
