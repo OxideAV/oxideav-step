@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/OxideAV/oxideav-step/compare/v0.0.7...v0.0.8) - 2026-12-28
+
+### Other
+
+- Take any 0.0 oxideav-ifc from 0.0.8 on
+
 ## [0.0.7](https://github.com/OxideAV/oxideav-step/compare/v0.0.6...v0.0.7) - 2026-12-27
 
 ### Other
