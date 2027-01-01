@@ -263,8 +263,8 @@ pub struct Geo<'a> {
     pub size: f64,
     curves: HashMap<u64, Rc<Curve>>,
     surfaces: HashMap<u64, Rc<Surface>>,
-    /// Resolved surfaces before density refinement.
-    raw_surfaces: HashMap<u64, Rc<Surface>>,
+    /// Only surfaces whose density depends on the individual face.
+    raw_surfaces: HashMap<u64, Surface>,
     /// Surfaces whose resolution failed (do not retry).
     bad_surfaces: HashMap<u64, GeometryError>,
     /// Curves whose resolution failed (do not retry).
@@ -550,37 +550,36 @@ impl<'a> Geo<'a> {
         if let Some(e) = self.bad_surfaces.get(&id) {
             return Err(e.clone());
         }
-        let raw = match self.raw_surfaces.get(&id) {
-            Some(r) => r.clone(),
-            None => match surface::resolve(self, id, 0) {
-                Ok(s) => {
-                    let r = Rc::new(s);
-                    self.raw_surfaces.insert(id, r.clone());
-                    r
-                }
-                Err(e) => {
-                    self.bad_surfaces.insert(id, e.clone());
-                    return Err(e);
-                }
-            },
+        let hint = if extent > 0.0 && extent.is_finite() {
+            extent
+        } else {
+            self.size
         };
-        if surface::extent_dependent(self, id) {
-            let hint = if extent > 0.0 && extent.is_finite() {
-                extent
-            } else {
-                self.size
-            };
-            return Ok(Rc::new((*raw).clone().with_chordal_tolerance(
+        if let Some(raw) = self.raw_surfaces.get(&id) {
+            return Ok(Rc::new(raw.clone().with_chordal_tolerance(
                 self.tol,
                 self.max_angle,
                 hint,
             )));
         }
-        let s = Rc::new(
-            (*raw)
-                .clone()
-                .with_chordal_tolerance(self.tol, self.max_angle, self.size),
-        );
+        let raw = match surface::resolve(self, id, 0) {
+            Ok(s) => s,
+            Err(e) => {
+                self.bad_surfaces.insert(id, e.clone());
+                return Err(e);
+            }
+        };
+        if surface::extent_dependent(self, id) {
+            self.raw_surfaces.insert(id, raw.clone());
+            return Ok(Rc::new(raw.with_chordal_tolerance(
+                self.tol,
+                self.max_angle,
+                hint,
+            )));
+        }
+        // Splines and sampled profiles can own large grids. Move them
+        // into the shared refined entry instead of retaining a raw copy.
+        let s = Rc::new(raw.with_chordal_tolerance(self.tol, self.max_angle, self.size));
         self.surfaces.insert(id, s.clone());
         Ok(s)
     }

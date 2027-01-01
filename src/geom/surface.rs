@@ -53,10 +53,7 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Surfa
         }
         if e.is_a("TOROIDAL_SURFACE") {
             let (major, minor) = (num("major_radius")?, num("minor_radius")?);
-            if minor < major {
-                return Surface::torus(frame, major, minor);
-            }
-            return Surface::degenerate_torus(frame, major, minor);
+            return torus(frame, major, minor);
         }
         return Err(GeometryError::Unsupported(e.inst.keyword.clone()));
     }
@@ -102,6 +99,16 @@ pub(super) fn resolve(geo: &mut Geo<'_>, id: u64, depth: usize) -> GResult<Surfa
     Err(GeometryError::Unsupported(e.inst.keyword.clone()))
 }
 
+// Offsetting a ring or revolving a circle may yield a horn or spindle
+// even when the underlying entity isn't a DEGENERATE_TOROIDAL_SURFACE.
+fn torus(frame: Transform, major: f64, minor: f64) -> GResult<Surface> {
+    if minor < major {
+        Surface::torus(frame, major, minor)
+    } else {
+        Surface::degenerate_torus(frame, major, minor)
+    }
+}
+
 /// `offset_surface(basis, d)`: elementary bases stay elementary (the
 /// offset of a plane / cylinder / sphere / torus / cone along its
 /// `∂S/∂u × ∂S/∂v` normal is the same kind with a shifted origin or
@@ -129,7 +136,7 @@ fn offset(geo: &mut Geo<'_>, bid: u64, d: f64, depth: usize) -> GResult<Surface>
         }
         if b.is_a("TOROIDAL_SURFACE") {
             let (major, minor) = (num("major_radius")?, num("minor_radius")?);
-            return Surface::torus(frame, major, minor + d);
+            return torus(frame, major, minor + d);
         }
         if b.is_a("CONICAL_SURFACE") {
             // Points move by d·n, n = (cos u, sin u, −tan α)/√(1+tan²α):
@@ -252,9 +259,7 @@ fn revolution(geo: &Geo<'_>, c: &Curve, o: [f64; 3], a: [f64; 3]) -> GResult<Sur
                 if big_r <= 1e-9 * (1.0 + *r) {
                     return Surface::sphere(frame_on_axis(centre), *r);
                 }
-                if *r < big_r {
-                    return Surface::torus(frame_on_axis(centre), big_r, *r);
-                }
+                return torus(frame_on_axis(centre), big_r, *r);
             }
             let (pts, _) = swept_points(geo, c)?;
             Surface::revolution(&pts, o, a)
@@ -409,8 +414,7 @@ fn quasi_uniform_knots(degree: usize, n: usize) -> GResult<(Vec<f64>, Vec<usize>
     Ok((knots, mults))
 }
 
-/// The unit normal of a plane face geometry (a `plane`, or a trimmed /
-/// curve-bounded surface on one): the plane's z axis.
+/// The plane's z axis, also preserved by offsets and trims.
 pub fn plane_normal(geo: &Geo<'_>, id: u64) -> Option<[f64; 3]> {
     let mut e = geo.entity(id).ok()?;
     for _ in 0..MAX_SURFACE_DEPTH {
@@ -418,7 +422,13 @@ pub fn plane_normal(geo: &Geo<'_>, id: u64) -> Option<[f64; 3]> {
             let frame = geo.placement(e.reference("position")?).ok()?;
             return normalise(apply_dir(&frame, [0.0, 0.0, 1.0]));
         }
-        if e.is_a("RECTANGULAR_TRIMMED_SURFACE") || e.is_a("CURVE_BOUNDED_SURFACE") {
+        if e.is_a("OFFSET_SURFACE") && !e.number("distance")?.is_finite() {
+            return None;
+        }
+        if e.is_a("RECTANGULAR_TRIMMED_SURFACE")
+            || e.is_a("CURVE_BOUNDED_SURFACE")
+            || e.is_a("OFFSET_SURFACE")
+        {
             e = geo.entity(e.reference("basis_surface")?).ok()?;
             continue;
         }
@@ -427,8 +437,7 @@ pub fn plane_normal(geo: &Geo<'_>, id: u64) -> Option<[f64; 3]> {
     None
 }
 
-/// True when face geometry `id` is planar (a `plane`, or a trimmed /
-/// curve-bounded surface on one): its faces are triangulated directly.
+/// Planes, including trims and offsets, can be triangulated directly.
 pub fn is_plane(geo: &Geo<'_>, id: u64) -> bool {
     plane_normal(geo, id).is_some()
 }
@@ -441,6 +450,34 @@ pub fn extent_dependent(geo: &Geo<'_>, id: u64) -> bool {
         let Ok(e) = geo.entity(cur) else { return false };
         if e.is_a("CONICAL_SURFACE") {
             return true;
+        }
+        if e.is_a("SURFACE_OF_REVOLUTION") {
+            // A sloped line generates a cone. Parallel and perpendicular
+            // lines generate a cylinder and a plane, respectively.
+            let Some(line) = e
+                .reference("swept_curve")
+                .and_then(|id| geo.entity(id).ok())
+            else {
+                return false;
+            };
+            if !line.is_a("LINE") {
+                return false;
+            }
+            let Some(dir) = line
+                .reference("dir")
+                .and_then(|id| geo.vector(id).ok())
+                .and_then(normalise)
+            else {
+                return false;
+            };
+            let Some((_, axis)) = e
+                .reference("axis_position")
+                .and_then(|id| geo.axis1(id).ok())
+            else {
+                return false;
+            };
+            let cosine = dot(dir, axis).abs();
+            return (1e-12..=1.0 - 1e-12).contains(&cosine);
         }
         if e.is_a("OFFSET_SURFACE")
             || e.is_a("RECTANGULAR_TRIMMED_SURFACE")
