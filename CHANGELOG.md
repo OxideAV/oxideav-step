@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/OxideAV/oxideav-step/compare/v0.0.8...v0.0.9) - 2027-01-01
+
+### Fixed
+
+- refine revolved cones per face and handle offsets across the torus axis
+
 ## [0.0.8](https://github.com/OxideAV/oxideav-step/compare/v0.0.7...v0.0.8) - 2026-12-28
 
 ### Other
